@@ -41,6 +41,7 @@ import type { DouyinSessionDiagnostic } from "../../src/content/douyin-session-d
 import type { DouyinMetadataDiagnostic } from "../../src/content/douyin-metadata-diagnostic";
 import { isDouyinLiveURL, type LiveQualityKey } from "../../src/content/douyin-live";
 import { isXiaohongshuLiveURL } from "../../src/content/xiaohongshu-live";
+import { isGenericMediaCapableURL } from "../../src/content/generic-media";
 import { bookmarksSyncMessage, isXBookmarksURL, type BookmarkPreviewItem, type BookmarksSyncOutcome } from "../../src/content/x-bookmarks";
 import type { CommentCollectResult, CommentSendMode } from "../../src/entrypoints/background";
 import type { LiveRecordingStartResult, LiveRoomInfo } from "../../src/entrypoints/background";
@@ -346,8 +347,8 @@ const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
 const tabId = tab?.id;
 
 const liveErrorCopy: Readonly<Record<string, string>> = {
-  NOT_LIVE_PAGE: "请在抖音或小红书直播间页面打开这个弹窗。",
-  LIVE_STREAM_NOT_FOUND: "页面上没读到直播流。刷新直播间、等画面出来后重试。",
+  NOT_LIVE_PAGE: "当前页面没有检测到可录制的直播或视频流。",
+  LIVE_STREAM_NOT_FOUND: "页面上没读到直播流。刷新页面、等画面出来后重试。",
   LIVE_FFMPEG_NOT_FOUND: "汲作里找不到录制组件（ffmpeg）。请更新或重装汲作，或在本机安装 ffmpeg 后重试。",
   LIVE_DISK_FULL: "磁盘空间不足，录制没有开始。",
   LIVE_ALREADY_RECORDING: "这个直播间已经在录了，去汲作里看。",
@@ -362,16 +363,21 @@ const liveErrorCopy: Readonly<Record<string, string>> = {
 
 async function setupLiveRecording(): Promise<void> {
   if (tabId === undefined || !tab?.url) return;
-  const platform = isDouyinLiveURL(tab.url)
+  const knownPlatform = isDouyinLiveURL(tab.url)
     ? "douyin"
     : isXiaohongshuLiveURL(tab.url) ? "xiaohongshu" : null;
-  if (!platform) return;
-  liveCard.hidden = false;
-  livePlatform.textContent = platform === "douyin" ? "抖音直播" : "小红书直播";
-  liveHint.textContent = "后台录制";
-  liveStart.disabled = true;
-  liveNote.textContent = "正在读取这场的清晰度…";
-  liveQuality.replaceChildren();
+  const isGenericCandidate = !knownPlatform && isGenericMediaCapableURL(tab.url);
+  if (!knownPlatform && !isGenericCandidate) return;
+
+  if (knownPlatform) {
+    liveCard.hidden = false;
+    livePlatform.textContent = knownPlatform === "douyin" ? "抖音直播" : "小红书直播";
+    liveHint.textContent = "后台录制";
+    liveStart.disabled = true;
+    liveNote.textContent = "正在读取这场的清晰度…";
+    liveQuality.replaceChildren();
+  }
+
   let info: LiveRoomInfo | undefined;
   try {
     info = await browser.runtime.sendMessage({ type: "live-room-info", tabId }) as LiveRoomInfo | undefined;
@@ -379,9 +385,31 @@ async function setupLiveRecording(): Promise<void> {
     info = undefined;
   }
   if (!info?.ok) {
+    if (isGenericCandidate) {
+      if (info?.code === "webrtc_only") {
+        liveCard.hidden = false;
+        livePlatform.textContent = "网页实时流";
+        liveHint.textContent = "WebRTC";
+        liveTitle.hidden = true;
+        liveQuality.replaceChildren();
+        liveStart.disabled = true;
+        liveStart.textContent = "暂不可直录";
+        liveNote.textContent = "当前画面走 WebRTC 实时流，无法直接嗅探地址；如播放器支持「线路切换 / 兼容线路」，切换后重新打开弹窗即可后台录制。";
+      }
+      return;
+    }
     liveNote.textContent = liveErrorCopy[info?.code ?? ""] ?? "没读到直播流，刷新页面后重试。";
     return;
   }
+
+  liveCard.hidden = false;
+  livePlatform.textContent = info.platform === "douyin"
+    ? "抖音直播"
+    : info.platform === "xiaohongshu"
+      ? "小红书直播"
+      : "网页视频流";
+  liveHint.textContent = "后台录制";
+  liveQuality.replaceChildren();
   const heading = [info.anchorName, info.title].filter((part): part is string => Boolean(part && part.trim())).join(" · ");
   liveTitle.textContent = heading;
   liveTitle.hidden = heading.length === 0;
@@ -398,6 +426,7 @@ async function setupLiveRecording(): Promise<void> {
   liveNote.textContent = liveRecordingDefaultNote({
     recommended: info.recommended,
     options: info.options,
+    platform: info.platform,
   });
 }
 

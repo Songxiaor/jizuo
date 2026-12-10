@@ -3,11 +3,13 @@ import Foundation
 public enum LiveRecordingPlatform: String, Codable, Sendable, CaseIterable {
   case douyin
   case xiaohongshu
+  case generic
 
   public var displayName: String {
     switch self {
     case .douyin: return "抖音"
     case .xiaohongshu: return "小红书"
+    case .generic: return "网页"
     }
   }
 }
@@ -191,7 +193,15 @@ public struct LiveRecordingRequest: Sendable, Equatable {
     }
 
     let headers = object["requestHeaders"] as? [String: Any]
-    let referer = trimmed(headers?["referer"] as? String, max: 2_048) ?? defaultReferer
+    let fallbackReferer: String = {
+      guard platform == .generic,
+            let scheme = page.scheme?.lowercased(),
+            let host = page.host?.lowercased(), !host.isEmpty
+      else { return defaultReferer }
+      let portPart = page.port.map { ":\($0)" } ?? ""
+      return "\(scheme)://\(host)\(portPart)/"
+    }()
+    let referer = trimmed(headers?["referer"] as? String, max: 2_048) ?? fallbackReferer
     let userAgent = trimmed(headers?["userAgent"] as? String, max: 512) ?? defaultUserAgent
 
     return LiveRecordingRequest(
@@ -232,6 +242,11 @@ public struct LiveRecordingRequest: Sendable, Equatable {
     for quality in order {
       let matching = variants.filter { $0.quality == quality }
       guard !matching.isEmpty else { continue }
+      if platform == .generic {
+        if let hls = matching.first(where: { $0.container == .hls }) { return hls }
+        if let flv = matching.first(where: { $0.container == .flv }) { return flv }
+        continue
+      }
       if quality == .origin {
         // 小红书原画是 H.264 FLV，可直接录；抖音原画必须 HLS。
         if platform == .xiaohongshu {
@@ -255,6 +270,8 @@ public struct LiveRecordingRequest: Sendable, Equatable {
       return host == "live.douyin.com"
     case .xiaohongshu:
       return host == "xiaohongshu.com" || host.hasSuffix(".xiaohongshu.com")
+    case .generic:
+      return !host.isEmpty && url.user == nil && url.password == nil
     }
   }
 
@@ -299,6 +316,8 @@ public struct LiveRecordingRequest: Sendable, Equatable {
       return host == "douyin.com" || host.hasSuffix(".douyin.com") ? cleaned : nil
     case .xiaohongshu:
       return host == "xiaohongshu.com" || host.hasSuffix(".xiaohongshu.com") ? cleaned : nil
+    case .generic:
+      return nil
     }
   }
 }

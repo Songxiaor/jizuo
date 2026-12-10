@@ -44,6 +44,7 @@ struct DouyinLiveRoomFetcher: LiveRoomFetching {
     referer: String
   ) async throws -> DouyinLiveRoom {
     guard platform == .douyin else { throw LiveRoomFetchError.unavailable }
+    guard platform != .generic else { throw LiveRoomFetchError.unavailable }
     guard let url = URL(string: pageURL) else { throw LiveRoomFetchError.unavailable }
     var request = URLRequest(url: url, timeoutInterval: timeout)
     request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
@@ -99,9 +100,13 @@ final class WebViewLiveRoomFetcher: NSObject, LiveRoomFetching, WKNavigationDele
     userAgent: String,
     referer: String
   ) async throws -> DouyinLiveRoom {
+    guard platform != .generic else { throw LiveRoomFetchError.unavailable }
     guard let url = URL(string: pageURL) else { throw LiveRoomFetchError.unavailable }
     defer { tearDown() }
     try await load(url, userAgent: userAgent)
+    if platform == .generic {
+      throw LiveRoomFetchError.unavailable
+    }
     if platform == .xiaohongshu {
       return try await readXiaohongshuRoom(pageURL: pageURL)
     }
@@ -334,6 +339,9 @@ struct FallbackLiveRoomFetcher: LiveRoomFetching {
     userAgent: String,
     referer: String
   ) async throws -> DouyinLiveRoom {
+    if platform == .generic {
+      throw LiveRoomFetchError.unavailable
+    }
     if platform == .xiaohongshu {
       return try await web.fetchRoom(
         platform: platform, pageURL: pageURL, userAgent: userAgent, referer: referer

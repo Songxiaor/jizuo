@@ -62,7 +62,7 @@ export function classifyMediaSource(
   if (path.endsWith(".m3u8") || type === "application/vnd.apple.mpegurl" || type === "application/x-mpegurl") {
     return { kind: "hls", transcriptionCapability: "conditional", ephemeralPlaybackURL: url.toString() };
   }
-  if (path.endsWith(".mp4") || path.endsWith(".mov") || type === "video/mp4" || type === "video/quicktime" || isDouyinVODHost || isDouyinPlayPath) {
+  if (path.endsWith(".mp4") || path.endsWith(".mov") || path.endsWith(".m4v") || type === "video/mp4" || type === "video/quicktime" || isDouyinVODHost || isDouyinPlayPath) {
     return { kind: "directFile", transcriptionCapability: "supported", ephemeralPlaybackURL: url.toString() };
   }
   return { kind: "unsupported", transcriptionCapability: "unavailable", failureReason: "unsupported_media_type" };
@@ -249,7 +249,7 @@ export function detectMediaInPage(documentLike: Document = document): MediaDescr
       const hostname = parsed.hostname.toLowerCase();
       const isDouyinVODHost = hostname === "douyinvod.com" || hostname.endsWith(".douyinvod.com");
       const isDouyinPlayPath = /^\/aweme\/v1\/(?:web\/)?play(?:\/|$)/u.test(path);
-      if (path.endsWith(".mp4") || path.endsWith(".mov") || type === "video/mp4" || type === "video/quicktime" || isDouyinVODHost || isDouyinPlayPath) {
+      if (path.endsWith(".mp4") || path.endsWith(".mov") || path.endsWith(".m4v") || type === "video/mp4" || type === "video/quicktime" || isDouyinVODHost || isDouyinPlayPath) {
         kind = "directFile"; transcriptionCapability = "supported"; ephemeralPlaybackURL = parsed.toString();
       } else {
         kind = "unsupported"; transcriptionCapability = "unavailable"; failureReason = "unsupported_media_type";

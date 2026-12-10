@@ -829,6 +829,7 @@ final class LocalImportController: ObservableObject {
     switch platform {
     case .douyin: return "douyinlive"
     case .xiaohongshu: return "xiaohongshulive"
+    case .generic: return "weblive"
     }
   }
 
@@ -909,6 +910,8 @@ final class LocalImportController: ObservableObject {
       guard host == "live.douyin.com" else { return nil }
     case .xiaohongshu:
       guard host == "xiaohongshu.com" || host.hasSuffix(".xiaohongshu.com") else { return nil }
+    case .generic:
+      break
     }
     components.query = nil
     components.fragment = nil
@@ -945,7 +948,12 @@ final class LocalImportController: ObservableObject {
   static func liveRecordingCreatorIdentity(
     _ payload: LiveRecordingIngestPayload
   ) -> LiveRecordingCreatorIdentity? {
-    let platform: ProfileImportPlatform = payload.platform == .douyin ? .douyin : .xiaohongshu
+    let platform: ProfileImportPlatform
+    switch payload.platform {
+    case .douyin: platform = .douyin
+    case .xiaohongshu: platform = .xiaohongshu
+    case .generic: return nil
+    }
     var authorID = admittedAnchorID(payload.anchorID)
     var profileURL: URL?
     if let raw = payload.anchorProfileURL,

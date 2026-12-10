@@ -80,7 +80,7 @@ enum CurrentCaptureMediaPreview {
   }
 
   static func isFavoriteEligible(_ descriptor: MediaDescriptor) -> Bool {
-    descriptor.kind == .directFile
+    (descriptor.kind == .directFile || descriptor.kind == .hls)
       && descriptor.ephemeralPlaybackURL.flatMap(URL.init(string:))?.scheme?.lowercased() == "https"
   }
 
@@ -94,14 +94,15 @@ enum CurrentCaptureMediaPreview {
       coverURL: descriptor.posterURL,
       durationSeconds: descriptor.durationSeconds,
       author: descriptor.author,
-      fallbackVideoURLs: descriptor.fallbackVideoURLs ?? []
+      fallbackVideoURLs: descriptor.fallbackVideoURLs ?? [],
+      isHLS: descriptor.kind == .hls
     )
   }
 
   static func favoriteUnavailableMessage(_ descriptor: MediaDescriptor) -> String {
     switch descriptor.kind {
     // 工程词（HLS、会话、直连）换成用户能懂的三类说法（2026-10-01）。
-    case .hls: "这种在线视频流暂时不能存到本机，现在可以先在这里看。"
+    case .hls: "播放地址过期了，请回到浏览器重新保存这个视频。"
     case .embed: "这个视频只能在原网页里看，不能存到本机。"
     case .browserSessionOnly: "这个视频只能在原网页里看，不能存到本机。"
     case .unsupported: "这个视频暂时不能存到本机。"

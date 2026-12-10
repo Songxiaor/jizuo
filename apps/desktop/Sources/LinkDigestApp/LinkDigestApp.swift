@@ -1447,12 +1447,18 @@ struct MainWindowLaunchGuard: ViewModifier {
       limits: .init(redirects: 4, responseBytes: LocalMediaStore.maxBytes, timeout: 120)
     )
     let mediaDownloader = mediaStore.map {
-      VideoMediaDownloader(resources: mediaResourceFetcher, store: $0)
+      VideoMediaDownloader(
+        resources: mediaResourceFetcher,
+        store: $0,
+        streamDownloader: SafeMediaStreamDownloader(),
+        ffmpegExecutableProvider: { FFmpegLocator.locate() }
+      )
     }
     let transcriptionTempStore = cacheRoot.map {
       TranscriptionTempStore(
         applicationSupportRoot: $0,
-        resources: mediaResourceFetcher
+        resources: mediaResourceFetcher,
+        ffmpegExecutableProvider: { FFmpegLocator.locate() }
       )
     }
     // 清理转写临时目录是目录遍历加递归删除，原来在主线程同步做、窗口都还没出来。

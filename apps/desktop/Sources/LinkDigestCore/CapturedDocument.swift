@@ -147,6 +147,8 @@ public struct CaptureMedia: Sendable, Equatable {
   /// 同一条视频的较低档直链，按码率从高到低。
   /// 主地址因为超过当前下载上限失败时按这个顺序改试；网络或权限错误不会用它。
   public let fallbackVideoURLs: [String]
+  /// 是否为 HLS（`.m3u8`）在线流：桌面端下载时走 `ffmpeg` 无损转封装成 MP4。
+  public let isHLS: Bool
 
   public init(
     platform: String,
@@ -155,7 +157,8 @@ public struct CaptureMedia: Sendable, Equatable {
     coverURL: String? = nil,
     durationSeconds: Double? = nil,
     author: String? = nil,
-    fallbackVideoURLs: [String] = []
+    fallbackVideoURLs: [String] = [],
+    isHLS: Bool = false
   ) {
     self.platform = platform
     self.videoURL = videoURL
@@ -164,6 +167,7 @@ public struct CaptureMedia: Sendable, Equatable {
     self.durationSeconds = durationSeconds
     self.author = author
     self.fallbackVideoURLs = fallbackVideoURLs
+    self.isHLS = isHLS
   }
 }
 

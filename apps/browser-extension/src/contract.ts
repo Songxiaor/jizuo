@@ -107,7 +107,7 @@ export type LiveRecordingMessage = {
   version: 1;
   requestId: string;
   createdAt: string;
-  platform: "douyin" | "xiaohongshu";
+  platform: "douyin" | "xiaohongshu" | "generic";
   pageURL: string;
   roomID?: string;
   anchorName?: string | null;
@@ -190,6 +190,7 @@ export function normalizeNativeResponse(value: unknown, expectedRequestId: strin
 const LIVE_HOSTS: Record<LiveRecordingMessage["platform"], (url: URL) => boolean> = {
   douyin: (url) => url.hostname.toLowerCase() === "live.douyin.com",
   xiaohongshu: (url) => /(^|\.)xiaohongshu\.com$/u.test(url.hostname.toLowerCase()),
+  generic: (url) => url.protocol === "https:" && url.hostname.trim().length > 0,
 };
 
 /**

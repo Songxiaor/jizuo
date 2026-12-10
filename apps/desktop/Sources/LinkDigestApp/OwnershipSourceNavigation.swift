@@ -48,6 +48,7 @@ enum OwnershipSourceNavigation {
     LocalImportSource.files.rawValue,
     "douyinlive",
     "xiaohongshulive",
+    "weblive",
     HistoryPlatformDisplay.workHost,
   ]
 

@@ -341,12 +341,17 @@ export function parseDouyinLiveRoom(
 }
 
 /** 下拉框的选项：每个清晰度一条，优先展示原画档的地址。 */
-export function pickQualityOptions(variants: readonly LiveVariant[]): LiveVariant[] {
+export function pickQualityOptions(
+  variants: readonly LiveVariant[],
+  platform: "douyin" | "xiaohongshu" | "generic" = "douyin",
+): LiveVariant[] {
   const byQuality = new Map<LiveQualityKey, LiveVariant>();
   for (const variant of variants) {
     const existing = byQuality.get(variant.quality);
     if (!existing) { byQuality.set(variant.quality, variant); continue; }
-    const preferred: LiveContainer = variant.quality === "origin" ? "hls" : "flv";
+    const preferred: LiveContainer = platform === "generic"
+      ? "hls"
+      : variant.quality === "origin" ? "hls" : "flv";
     if (existing.container !== preferred && variant.container === preferred) {
       byQuality.set(variant.quality, variant);
     }
@@ -377,7 +382,7 @@ export function liveQualityLabel(variant: Pick<LiveVariant, "quality" | "label" 
 export function selectLiveVariant(
   variants: readonly LiveVariant[],
   requested: LiveQualityKey,
-  platform: "douyin" | "xiaohongshu" = "douyin",
+  platform: "douyin" | "xiaohongshu" | "generic" = "douyin",
 ): LiveVariant | null {
   const order: LiveQualityKey[] = (() => {
     const index = QUALITY_ORDER.indexOf(requested);
@@ -388,6 +393,14 @@ export function selectLiveVariant(
   for (const quality of order) {
     const matching = variants.filter((variant) => variant.quality === quality);
     if (matching.length === 0) continue;
+    if (platform === "generic") {
+      // 泛网页直播/流录制：优先 HLS（断流重连更稳），没有时直接用 FLV。
+      const hls = matching.find((variant) => variant.container === "hls");
+      if (hls) return hls;
+      const flv = matching.find((variant) => variant.container === "flv");
+      if (flv) return flv;
+      continue;
+    }
     if (quality === "origin") {
       // 小红书原画是 H.264 FLV，可直接录；抖音原画走 HLS。
       if (platform === "xiaohongshu") {

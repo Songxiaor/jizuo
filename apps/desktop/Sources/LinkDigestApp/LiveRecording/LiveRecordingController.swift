@@ -1,6 +1,7 @@
 import AVFoundation
 import AppKit
 import Foundation
+import LinkDigestAdapters
 import LinkDigestCore
 
 struct LiveRecordingIngestPayload: Sendable {
@@ -79,6 +80,7 @@ final class LiveRecordingController: ObservableObject {
   private let ffmpegURL: URL?
   private let fetcher: LiveRoomFetching
   private let makeRunner: @MainActor () -> FFmpegProcessRunner
+  private let admitStreamURL: @Sendable (URL) async throws -> Void
   private var runners: [String: FFmpegProcessRunner] = [:]
   /// 合并用的 ffmpeg。和录制 runner 分开登记，退出时同样要收掉。
   private var mergeRunners: [String: FFmpegProcessRunner] = [:]
@@ -91,12 +93,16 @@ final class LiveRecordingController: ObservableObject {
     preferences: LiveRecordingPreferences,
     ffmpegURL: URL? = try? FFmpegLocator.requireExecutable(),
     fetcher: LiveRoomFetching = FallbackLiveRoomFetcher(),
-    makeRunner: @escaping @MainActor () -> FFmpegProcessRunner = { FFmpegProcessRunner() }
+    makeRunner: @escaping @MainActor () -> FFmpegProcessRunner = { FFmpegProcessRunner() },
+    admitStreamURL: @escaping @Sendable (URL) async throws -> Void = { url in
+      try await SafeMediaStreamDownloader().admit(url)
+    }
   ) {
     self.preferences = preferences
     self.ffmpegURL = ffmpegURL
     self.fetcher = fetcher
     self.makeRunner = makeRunner
+    self.admitStreamURL = admitStreamURL
   }
 
   var activeCount: Int {
@@ -319,6 +325,19 @@ final class LiveRecordingController: ObservableObject {
           action = machine.handle(.streamRefreshEnded)
           continue
         }
+        // 泛网页直播允许任意页面域名，开录前必须过公网 SSRF 门禁，禁止拉私有网段/回环地址。
+        if request.platform == .generic {
+          guard let streamURL = URL(string: current.url),
+                (try? await admitStreamURL(streamURL)) != nil
+          else {
+            update(id) { state in
+              state.phase = .failed("为保护本机网络，\(ProductDisplay.name)不能录制这个流地址。")
+              state.failureMessage = "流地址未通过公网安全校验。"
+            }
+            tasks[id] = nil
+            return
+          }
+        }
         let output = LiveRecordingNaming.segmentURL(
           segmentsDirectory: segmentsDirectory,
           index: machine.segmentCount + 1
@@ -386,8 +405,20 @@ final class LiveRecordingController: ObservableObject {
 
       case let .reconnect(delay):
         update(id) { $0.phase = machine.phase }
-        if await sleepUnlessStopped(id: id, seconds: delay) {
+        let effectiveDelay = request.platform == .generic
+          ? max(delay, consecutiveEmptySegments > 0 ? 3.0 : 1.0)
+          : delay
+        if await sleepUnlessStopped(id: id, seconds: effectiveDelay) {
           action = machine.handle(.userRequestedStop)
+          update(id) { $0.phase = machine.phase }
+          continue
+        }
+        if request.platform == .generic {
+          // 泛网页私域直播通常依赖用户浏览器里的短信/账号登录态，无登录态的隐藏 WebView
+          // 无法重新打开页面取流；断流时直接复用已嗅探的流地址重试，连续空段达 3 次自动收尾合并。
+          action = variant == nil
+            ? machine.handle(.streamRefreshEnded)
+            : machine.handle(.streamRefreshFoundLive)
           update(id) { $0.phase = machine.phase }
           continue
         }

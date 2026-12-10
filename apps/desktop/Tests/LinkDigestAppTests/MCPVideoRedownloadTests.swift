@@ -126,11 +126,17 @@ final class MCPVideoRedownloadTests: XCTestCase {
     let model = makeModel(downloads: RedownloadCounter())
     let failed = await model.redownloadVideoForAgent(taskID: id) { _ in throw SessionMediaRefreshError.networkOrParse }
     XCTAssertEqual(failed, .failed(SessionMediaRefreshError.networkOrParse.userMessage))
-    let hls = await model.redownloadVideoForAgent(taskID: id) { _ in
-      MediaDescriptor(kind: .hls, pageURL: "https://x.test", canonicalURL: "https://x.test", platform: "douyin",
-                      ephemeralPlaybackURL: "https://x.test/a.m3u8", transcriptionCapability: .supported)
+    let sessionOnly = await model.redownloadVideoForAgent(taskID: id) { _ in
+      MediaDescriptor(
+        kind: .browserSessionOnly,
+        pageURL: "https://x.test",
+        canonicalURL: "https://x.test",
+        platform: "douyin",
+        transcriptionCapability: .unavailable,
+        failureReason: .blobOrMSE
+      )
     }
-    guard case .failed = hls else { return XCTFail("HLS 不能存到本机，应报失败") }
+    guard case .failed = sessionOnly else { return XCTFail("仅原网页可播流不能存到本机，应报失败") }
     XCTAssertNil(try repository.detail(taskID: id).media)
   }
 

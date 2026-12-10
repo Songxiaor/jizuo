@@ -127,6 +127,19 @@ public final class LocalMediaStore: @unchecked Sendable {
     throw MediaDownloadError.unsupportedContainer
   }
 
+  /// 只读文件前 64 字节验证 ISO BMFF 头，避免把上百 MB/GB 视频整段读进内存。
+  public static func validatedContainer(fileAt url: URL, contentType: String?) throws -> String {
+    let handle: FileHandle
+    do {
+      handle = try FileHandle(forReadingFrom: url)
+    } catch {
+      throw MediaDownloadError.emptyBody
+    }
+    defer { try? handle.close() }
+    let header = (try? handle.read(upToCount: 64)) ?? Data()
+    return try validatedContainer(body: header, contentType: contentType)
+  }
+
   public static func contentSHA256(_ data: Data) -> String {
     SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
   }
@@ -207,6 +220,70 @@ public final class LocalMediaStore: @unchecked Sendable {
       let temporary = directory.appendingPathComponent(".linkdigest-\(UUID().uuidString).tmp", isDirectory: false)
       do {
         try data.write(to: temporary, options: [.withoutOverwriting])
+        if fileManager.fileExists(atPath: destination.path) {
+          try validateExistingDestination(destination, expectedSHA256: sha)
+          try? fileManager.removeItem(at: temporary)
+        } else {
+          try fileManager.moveItem(at: temporary, to: destination)
+          didCreateFile = true
+        }
+      } catch {
+        try? fileManager.removeItem(at: temporary)
+        throw error
+      }
+    }
+    let bookmark: Data?
+    if directoryLease != nil {
+      do { bookmark = try storagePreference?.bookmarkForFile(destination) }
+      catch {
+        if didCreateFile { try? fileManager.removeItem(at: destination) }
+        throw MediaDownloadError.storageLocationUnavailable
+      }
+    } else {
+      bookmark = nil
+    }
+    return .init(
+      relativePath: relative,
+      sha256: sha,
+      fileBookmark: bookmark,
+      fileURL: destination,
+      didCreateFile: didCreateFile
+    )
+  }
+
+  /// 流式落库：从本机临时文件计算分块 SHA-256 并原子移入媒体目录，不把大文件读进内存。
+  public func storeDetailed(fileAt sourceURL: URL, preferredExtension: String) throws -> StoredFile {
+    let values = try? sourceURL.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+    guard values?.isRegularFile == true, let rawSize = values?.fileSize, rawSize > 0 else {
+      throw MediaDownloadError.emptyBody
+    }
+    let directoryLease: SecurityScopedURLLease?
+    do { directoryLease = try storagePreference?.directoryLease() }
+    catch { throw MediaDownloadError.storageLocationUnavailable }
+    let directory = directoryLease?.url ?? root
+    if directoryLease == nil {
+      try ensureRoot()
+    } else {
+      let dirValues = try? directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+      guard dirValues?.isDirectory == true, dirValues?.isSymbolicLink != true else {
+        throw MediaDownloadError.storageLocationUnavailable
+      }
+    }
+    if directoryLease == nil {
+      enforceTotalCapacity(incomingByteCount: rawSize)
+    }
+    try assertDiskSpace(forByteCount: rawSize, at: directory)
+    let sha = try LocalFileImportReader.contentSHA256(of: sourceURL)
+    let ext = preferredExtension.hasPrefix(".") ? String(preferredExtension.dropFirst()) : preferredExtension
+    let relative = "\(sha).\(ext)"
+    let destination = directory.appendingPathComponent(relative, isDirectory: false)
+    var didCreateFile = false
+    if fileManager.fileExists(atPath: destination.path) {
+      try validateExistingDestination(destination, expectedSHA256: sha)
+    } else {
+      let temporary = directory.appendingPathComponent(".linkdigest-\(UUID().uuidString).tmp", isDirectory: false)
+      do {
+        try fileManager.copyItem(at: sourceURL, to: temporary)
         if fileManager.fileExists(atPath: destination.path) {
           try validateExistingDestination(destination, expectedSHA256: sha)
           try? fileManager.removeItem(at: temporary)
@@ -769,6 +846,9 @@ public final class VideoMediaDownloader: @unchecked Sendable {
   private let resources: any SafeResourceFetching
   private let store: LocalMediaStore
   private let nowMilliseconds: @Sendable () -> Int64
+  private let streamDownloader: SafeMediaStreamDownloader?
+  private let ffmpegExecutableProvider: @Sendable () -> URL?
+  private let hlsAdmitURL: (@Sendable (URL) async throws -> Void)?
 
   /// CDNs (notably Douyin) reject the default `LinkDigest/0.1` client with 403.
   /// Present the same public browser identity as the audio-download path; still
@@ -782,11 +862,33 @@ public final class VideoMediaDownloader: @unchecked Sendable {
     store: LocalMediaStore,
     nowMilliseconds: @escaping @Sendable () -> Int64 = {
       Int64((Date().timeIntervalSince1970 * 1_000).rounded())
-    }
+    },
+    streamDownloader: SafeMediaStreamDownloader? = nil,
+    ffmpegExecutableProvider: (@Sendable () -> URL?)? = nil,
+    hlsAdmitURL: (@Sendable (URL) async throws -> Void)? = nil
   ) {
     self.resources = resources
     self.store = store
     self.nowMilliseconds = nowMilliseconds
+    self.streamDownloader = streamDownloader
+    self.ffmpegExecutableProvider = ffmpegExecutableProvider ?? { HLSStreamDownloader.defaultFFmpegExecutable() }
+    self.hlsAdmitURL = hlsAdmitURL
+  }
+
+  /// 提取页面 origin 作为泛站点最小 Referer/Origin，不携带路径、查询串、token 或 Cookie。
+  public static func originReferer(from pageURL: String?) -> (referer: String, origin: String)? {
+    guard let raw = pageURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+          let url = URL(string: raw),
+          let scheme = url.scheme?.lowercased(),
+          scheme == "https" || scheme == "http",
+          let host = url.host?.lowercased(),
+          !host.isEmpty,
+          url.user == nil,
+          url.password == nil
+    else { return nil }
+    let portPart = url.port.map { ":\($0)" } ?? ""
+    let origin = "\(scheme)://\(host)\(portPart)"
+    return (referer: "\(origin)/", origin: origin)
   }
 
   public func downloadAndStore(
@@ -907,11 +1009,40 @@ public final class VideoMediaDownloader: @unchecked Sendable {
     // 只发站点根，不把带查询串的观看页地址泄给 CDN；同样不带 cookie。
     if media.platform == "bilibili" {
       headers["Referer"] = "https://www.bilibili.com/"
+    } else if media.platform != "douyin", let origin = Self.originReferer(from: pageURL) {
+      // 泛网页视频（如私域课程、腾讯云/阿里云点播 CDN）通常校验同源 Referer；
+      // 只发 origin 根地址，绝不带路径/查询串/Cookie。
+      headers["Referer"] = origin.referer
+      headers["Origin"] = origin.origin
     }
     // The effective ceiling is the smaller of what the user allowed and what the
     // volume can actually spare, so a large download fails fast with a clear
     // reason instead of filling the disk and failing at write time.
     let effectiveLimit = store.effectiveDownloadLimitBytes()
+
+    if media.isHLS || url.path.lowercased().hasSuffix(".m3u8") {
+      return try await downloadHLSAndStore(
+        url: url,
+        media: media,
+        referer: headers["Referer"],
+        effectiveLimit: effectiveLimit,
+        taskID: taskID,
+        snapshotID: snapshotID
+      )
+    }
+
+    if let streamDownloader {
+      return try await downloadStreamedAndStore(
+        url: url,
+        media: media,
+        headers: headers,
+        effectiveLimit: effectiveLimit,
+        streamDownloader: streamDownloader,
+        taskID: taskID,
+        snapshotID: snapshotID
+      )
+    }
+
     let response: SafeResourceResponse
     do {
       response = try await resources.fetchResource(
@@ -982,6 +1113,154 @@ public final class VideoMediaDownloader: @unchecked Sendable {
       "host": AppLog.host(url),
       "platform": media.platform,
       "bytes": String(body.count),
+    ])
+    return .init(asset: asset, storedFile: stored)
+  }
+
+  private func downloadHLSAndStore(
+    url: URL,
+    media: CaptureMedia,
+    referer: String?,
+    effectiveLimit: Int,
+    taskID: TaskID,
+    snapshotID: ContentSnapshotID?
+  ) async throws -> DownloadResult {
+    guard let ffmpegURL = ffmpegExecutableProvider() else {
+      throw MediaDownloadError.unsupportedContainer
+    }
+    let workspace = FileManager.default.temporaryDirectory
+      .appendingPathComponent("linkdigest-hls-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: workspace) }
+    let outputURL = workspace.appendingPathComponent("output.mp4", isDirectory: false)
+    let byteSize = try await HLSStreamDownloader.downloadToMP4(
+      from: url,
+      to: outputURL,
+      userAgent: Self.browserUserAgent,
+      referer: referer,
+      byteLimit: effectiveLimit,
+      ffmpegURL: ffmpegURL,
+      admitURL: hlsAdmitURL
+    )
+    let fileExtension = try LocalMediaStore.validatedContainer(fileAt: outputURL, contentType: "video/mp4")
+    let stored = try store.storeDetailed(fileAt: outputURL, preferredExtension: fileExtension)
+    let asset = MediaAsset(
+      taskID: taskID,
+      snapshotID: snapshotID,
+      relativePath: stored.relativePath,
+      fileBookmark: stored.fileBookmark,
+      contentSHA256: stored.sha256,
+      byteSize: byteSize,
+      durationSeconds: media.durationSeconds,
+      platform: media.platform,
+      author: media.author,
+      transcriptionStatus: .none,
+      createdAtMilliseconds: nowMilliseconds()
+    )
+    AppLog.info(.media, "media_download_succeeded", [
+      "host": AppLog.host(url),
+      "platform": media.platform,
+      "bytes": String(byteSize),
+    ])
+    return .init(asset: asset, storedFile: stored)
+  }
+
+  private func downloadStreamedAndStore(
+    url: URL,
+    media: CaptureMedia,
+    headers: [String: String],
+    effectiveLimit: Int,
+    streamDownloader: SafeMediaStreamDownloader,
+    taskID: TaskID,
+    snapshotID: ContentSnapshotID?
+  ) async throws -> DownloadResult {
+    let workspace = FileManager.default.temporaryDirectory
+      .appendingPathComponent("linkdigest-dl-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: workspace) }
+
+    let videoTempURL = workspace.appendingPathComponent("video.bin", isDirectory: false)
+    let downloaded: SafeMediaStreamDownloader.DownloadedFile
+    do {
+      downloaded = try await streamDownloader.downloadDetailed(
+        from: url,
+        to: videoTempURL,
+        headers: headers,
+        timeout: 180,
+        byteLimit: effectiveLimit
+      )
+    } catch let error as SafeMediaStreamDownloader.Failure {
+      switch error {
+      case .unsafeURL: throw MediaDownloadError.unsafeURL
+      case .responseStatus: throw MediaDownloadError.responseStatus
+      case .responseTooLarge: throw MediaDownloadError.responseTooLarge
+      }
+    } catch is CancellationError {
+      throw MediaDownloadError.cancelled
+    } catch {
+      throw MediaDownloadError.network
+    }
+
+    guard downloaded.byteSize > 0 else { throw MediaDownloadError.emptyBody }
+    guard downloaded.byteSize <= Int64(effectiveLimit) else { throw MediaDownloadError.responseTooLarge }
+    var fileExtension = try LocalMediaStore.validatedContainer(
+      fileAt: videoTempURL,
+      contentType: downloaded.contentType
+    )
+    var finalTempURL = videoTempURL
+    var finalByteSize = downloaded.byteSize
+
+    if let companion = media.companionAudioURL,
+       let companionURL = URL(string: companion),
+       companionURL.scheme?.lowercased() == "https" {
+      let audioTempURL = workspace.appendingPathComponent("audio.bin", isDirectory: false)
+      let muxedURL = workspace.appendingPathComponent("muxed.mp4", isDirectory: false)
+      do {
+        let audio = try await streamDownloader.downloadDetailed(
+          from: companionURL,
+          to: audioTempURL,
+          headers: headers,
+          timeout: 180,
+          byteLimit: effectiveLimit
+        )
+        guard audio.byteSize > 0 else { throw MediaDownloadError.emptyBody }
+        _ = try LocalMediaStore.validatedContainer(fileAt: audioTempURL, contentType: audio.contentType)
+        try await SeparateTrackMuxer.mux(
+          videoFileURL: videoTempURL,
+          audioFileURL: audioTempURL,
+          destinationURL: muxedURL
+        )
+        let muxedSize = Int64((try? muxedURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+        if muxedSize > 0 && muxedSize <= Int64(effectiveLimit) {
+          finalTempURL = muxedURL
+          finalByteSize = muxedSize
+          fileExtension = "mp4"
+        }
+      } catch is CancellationError {
+        throw MediaDownloadError.cancelled
+      } catch {
+        // 保留画面那条继续走原路径。
+      }
+    }
+
+    let stored = try store.storeDetailed(fileAt: finalTempURL, preferredExtension: fileExtension)
+    let asset = MediaAsset(
+      taskID: taskID,
+      snapshotID: snapshotID,
+      relativePath: stored.relativePath,
+      fileBookmark: stored.fileBookmark,
+      contentSHA256: stored.sha256,
+      byteSize: finalByteSize,
+      durationSeconds: media.durationSeconds,
+      platform: media.platform,
+      author: media.author,
+      transcriptionStatus: .none,
+      createdAtMilliseconds: nowMilliseconds()
+    )
+    AppLog.info(.media, "media_download_succeeded", [
+      "host": AppLog.host(url),
+      "platform": media.platform,
+      "bytes": String(finalByteSize),
     ])
     return .init(asset: asset, storedFile: stored)
   }

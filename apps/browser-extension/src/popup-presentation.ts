@@ -28,7 +28,11 @@ const liveQualityName: Readonly<Record<LiveQualityKey, string>> = {
 export function liveRecordingDefaultNote(input: {
   recommended: LiveQualityKey;
   options: ReadonlyArray<{ quality: LiveQualityKey }>;
+  platform?: "douyin" | "xiaohongshu" | "generic";
 }): string {
+  if (input.platform === "generic") {
+    return "已识别页面视频流。录制在汲作后台进行，关掉网页也不影响。";
+  }
   if (input.recommended === "origin") {
     return "默认原画。录制在汲作后台进行，关掉网页也不影响。";
   }

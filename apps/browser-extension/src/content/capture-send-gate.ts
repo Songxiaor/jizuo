@@ -12,6 +12,7 @@ export function captureSendBlockReason(page: {
   captureIssue?: CaptureQualityIssueCode;
   completeness?: ExtractedPage["completeness"];
   characterCount: number;
+  hasPlayableMedia?: boolean;
 }): CaptureQualityIssueCode | undefined {
   const issue = page.captureIssue;
   if (!issue) return undefined;
@@ -25,7 +26,7 @@ export function captureSendBlockReason(page: {
     "CAPTURE_APP_SHELL",
     "CAPTURE_NAVIGATION_ONLY",
   ]);
-  if (softAllow.has(issue) && page.characterCount >= 200) {
+  if (softAllow.has(issue) && (page.characterCount >= 200 || page.hasPlayableMedia === true)) {
     return undefined;
   }
 

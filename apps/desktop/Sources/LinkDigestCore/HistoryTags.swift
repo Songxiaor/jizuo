@@ -269,13 +269,14 @@ public enum HistoryPlatformRegistry {
     // 小红书的「X」还和推特撞脸（2026-11-11 Syc 走查）。
     .init(canonicalHost: "douyinlive", displayName: "抖音直播", exactHosts: ["douyinlive"], bundledAssetName: "douyin"),
     .init(canonicalHost: "xiaohongshulive", displayName: "小红书直播", exactHosts: ["xiaohongshulive"], bundledAssetName: "xiaohongshu"),
+    .init(canonicalHost: "weblive", displayName: "网页直播", exactHosts: ["weblive"]),
   ]
 
   /// 直播录制来源的 host（`linkdigest-local://<host>/…`）。
   ///
   /// 它们和「本地文件」一样走本机来源通道，但不是文件：图标、悬停说明都要按平台办，
   /// 不能套「改成「外部」的…」那一类模板。
-  public static let liveRecordingHosts: Set<String> = ["douyinlive", "xiaohongshulive"]
+  public static let liveRecordingHosts: Set<String> = ["douyinlive", "xiaohongshulive", "weblive"]
 
   public static func isLiveRecordingHost(_ rawHost: String) -> Bool {
     liveRecordingHosts.contains(canonicalHost(for: rawHost))

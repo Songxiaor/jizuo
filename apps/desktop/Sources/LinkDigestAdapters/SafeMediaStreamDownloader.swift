@@ -20,6 +20,13 @@ public struct SafeMediaStreamDownloader: Sendable {
     case unsafeURL
     /// 对端回了非 2xx。
     case responseStatus
+    /// 响应体积超过调用方允许上限（HEAD/Content-Length 或流式写盘中触发）。
+    case responseTooLarge
+  }
+
+  public struct DownloadedFile: Sendable, Equatable {
+    public let byteSize: Int64
+    public let contentType: String?
   }
 
   private let policy: PublicWebURLPolicy
@@ -61,22 +68,68 @@ public struct SafeMediaStreamDownloader: Sendable {
     headers: [String: String]?,
     timeout: TimeInterval = 60
   ) async throws {
+    _ = try await downloadDetailed(
+      from: url,
+      to: destination,
+      headers: headers,
+      timeout: timeout,
+      byteLimit: nil
+    )
+  }
+
+  /// 带体积上限与 Content-Type 返回的流式下载。大文件全程写盘，不整段进内存。
+  public func downloadDetailed(
+    from url: URL,
+    to destination: URL,
+    headers: [String: String]?,
+    timeout: TimeInterval = 180,
+    byteLimit: Int? = nil
+  ) async throws -> DownloadedFile {
     try await admit(url)
-    let guardDelegate = RedirectGuard(policy: policy)
+    let limit = byteLimit.map(Int64.init)
+    if let limit, limit <= 0 {
+      throw Failure.responseTooLarge
+    }
+    let guardDelegate = RedirectGuard(policy: policy, byteLimit: limit)
     let session = URLSession(
       configuration: .default,
       delegate: guardDelegate,
       delegateQueue: nil
     )
     defer { session.finishTasksAndInvalidate() }
-    let (tempURL, response) = try await session.download(for: request(url: url, headers: headers, timeout: timeout))
+    let tempURL: URL
+    let response: URLResponse
+    do {
+      (tempURL, response) = try await session.download(for: request(url: url, headers: headers, timeout: timeout))
+    } catch {
+      if guardDelegate.exceededLimit {
+        throw Failure.responseTooLarge
+      }
+      throw error
+    }
+    if guardDelegate.exceededLimit {
+      try? FileManager.default.removeItem(at: tempURL)
+      throw Failure.responseTooLarge
+    }
     if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+      try? FileManager.default.removeItem(at: tempURL)
       throw Failure.responseStatus
+    }
+    if let limit, response.expectedContentLength > 0, response.expectedContentLength > limit {
+      try? FileManager.default.removeItem(at: tempURL)
+      throw Failure.responseTooLarge
+    }
+    let size = Int64((try? tempURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+    if let limit, size > limit {
+      try? FileManager.default.removeItem(at: tempURL)
+      throw Failure.responseTooLarge
     }
     if FileManager.default.fileExists(atPath: destination.path) {
       try FileManager.default.removeItem(at: destination)
     }
     try FileManager.default.moveItem(at: tempURL, to: destination)
+    let contentType = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type")
+    return DownloadedFile(byteSize: size, contentType: contentType)
   }
 
   /// HEAD 体积预检。`nil` 表示对端没给可用长度；地址不安全时抛错，不静默放行。
@@ -88,7 +141,7 @@ public struct SafeMediaStreamDownloader: Sendable {
     try await admit(url)
     var probe = request(url: url, headers: headers, timeout: max(0.05, timeout))
     probe.httpMethod = "HEAD"
-    let guardDelegate = RedirectGuard(policy: policy)
+    let guardDelegate = RedirectGuard(policy: policy, byteLimit: nil)
     let session = URLSession(configuration: .default, delegate: guardDelegate, delegateQueue: nil)
     defer { session.finishTasksAndInvalidate() }
     guard let (_, response) = try? await session.data(for: probe),
@@ -113,12 +166,44 @@ public struct SafeMediaStreamDownloader: Sendable {
 
 /// URLSession 默认自己跟重定向，跟到哪儿不经过门禁。这里把每一跳都送回
 /// `PublicWebURLPolicy`：判定不通过就断在这一跳，https 也不允许降级成 http。
-private final class RedirectGuard: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+private final class RedirectGuard: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
   private let policy: PublicWebURLPolicy
+  private let byteLimit: Int64?
+  private let lock = NSLock()
+  private var _exceededLimit = false
 
-  init(policy: PublicWebURLPolicy) {
-    self.policy = policy
+  var exceededLimit: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return _exceededLimit
   }
+
+  init(policy: PublicWebURLPolicy, byteLimit: Int64?) {
+    self.policy = policy
+    self.byteLimit = byteLimit
+  }
+
+  private func markExceededLimit() {
+    lock.lock()
+    _exceededLimit = true
+    lock.unlock()
+  }
+
+  func urlSession(
+    _: URLSession,
+    downloadTask: URLSessionDownloadTask,
+    didWriteData _: Int64,
+    totalBytesWritten: Int64,
+    totalBytesExpectedToWrite: Int64
+  ) {
+    guard let byteLimit else { return }
+    if totalBytesWritten > byteLimit || (totalBytesExpectedToWrite > 0 && totalBytesExpectedToWrite > byteLimit) {
+      markExceededLimit()
+      downloadTask.cancel()
+    }
+  }
+
+  func urlSession(_: URLSession, downloadTask _: URLSessionDownloadTask, didFinishDownloadingTo _: URL) {}
 
   func urlSession(
     _: URLSession,

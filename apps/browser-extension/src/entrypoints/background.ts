@@ -59,6 +59,11 @@ import {
   isXiaohongshuLiveURL,
 } from "../content/xiaohongshu-live";
 import {
+  genericOriginReferer,
+  isGenericMediaCapableURL,
+  type GenericPageMediaResult,
+} from "../content/generic-media";
+import {
   isXiaohongshuNoteURL,
   readXiaohongshuVideoStreamInMainWorld,
   xiaohongshuCanonicalURL,
@@ -1537,7 +1542,8 @@ async function upgradeBrowserSessionMedia(
   page: ExtractedPage,
 ): Promise<ExtractedPage> {
   const detected = page.mediaDescriptor;
-  if (detected && detected.kind !== "browserSessionOnly") return page;
+  if (detected?.failureReason === "drm_or_encrypted") return page;
+  if (detected && detected.kind !== "browserSessionOnly" && detected.kind !== "unsupported") return page;
   const base = {
     pageURL: tabURL,
     ...(detected?.posterURL ? { posterURL: detected.posterURL } : {}),
@@ -1601,6 +1607,35 @@ async function upgradeBrowserSessionMedia(
         },
       };
     }
+
+    if (isGenericMediaCapableURL(tabURL)) {
+      const results = await browser.scripting.executeScript({
+        target: { tabId, frameIds: [0] },
+        world: "MAIN",
+        files: ["/generic-live.js"],
+      });
+      const probed = results[0]?.result as GenericPageMediaResult | undefined;
+      const upgraded = probed?.upgradedMedia;
+      if (!upgraded?.url) return page;
+      return {
+        ...page,
+        mediaDescriptor: {
+          pageURL: tabURL,
+          canonicalURL: detected?.canonicalURL ?? tabURL,
+          platform: detected?.platform ?? "generic",
+          kind: upgraded.kind,
+          ephemeralPlaybackURL: upgraded.url,
+          mimeType: upgraded.mimeType,
+          ...(detected?.posterURL ? { posterURL: detected.posterURL } : {}),
+          ...(detected?.durationSeconds ? { durationSeconds: detected.durationSeconds } : {}),
+          ...(detected?.author ? { author: detected.author } : {}),
+          candidateCount: detected?.candidateCount ?? 1,
+          selectionReason: detected?.selectionReason ?? "singleCandidate",
+          playbackState: detected?.playbackState ?? "unknown",
+          transcriptionCapability: upgraded.kind === "directFile" ? "supported" : "conditional",
+        },
+      };
+    }
   } catch {
     // MAIN world 注入在受限页面会失败——保留 DOM 探测的结论即可，不影响正文。
   }
@@ -1648,9 +1683,35 @@ async function captureAttemptFromTab(
     });
     page = result[0]?.result as ExtractedPage;
     if (!page) throw new Error("CAPTURE_CONTENT_EMPTY");
-    // Soft-gate: selection / substantial body can still send on login-wall /
-    // SPA shells so a logged-in current tab remains usable. Hard failures still throw.
-    const blockReason = captureSendBlockReason(page);
+    if (page.captureIssue === "CAPTURE_SECURITY_CHALLENGE") {
+      throw new Error(page.captureIssue);
+    }
+    page = enrichXCaptureWithTitleFallback(page, tab?.title ?? null);
+    const mediaResults = await browser.scripting.executeScript({
+      target: { tabId },
+      func: detectMediaInPage,
+    }).catch(() => undefined);
+    const mediaDescriptor = mediaResults?.[0]?.result as MediaDescriptor | undefined;
+    page = attachDetectedMedia(page, mediaDescriptor);
+    page = await upgradeBrowserSessionMedia(tabId, tabURL, page);
+    const hasPlayableMedia = page.mediaDescriptor?.kind === "directFile"
+      || page.mediaDescriptor?.kind === "hls";
+    if (hasPlayableMedia && (!page.text || !page.text.trim())) {
+      const fallbackText = `# ${(page.title || tab?.title || "网页视频").trim()}`;
+      const next: ExtractedPage = {
+        ...page,
+        text: fallbackText,
+        characterCount: [...fallbackText].length,
+        completeness: "visible_only",
+      };
+      if (next.captureIssue === "CAPTURE_CONTENT_EMPTY") {
+        delete next.captureIssue;
+      }
+      page = next;
+    }
+    // Soft-gate: selection / substantial body / playable video can still send on
+    // login-wall / SPA shells so a logged-in current tab remains usable. Hard failures still throw.
+    const blockReason = captureSendBlockReason({ ...page, hasPlayableMedia });
     if (blockReason) throw new Error(blockReason);
     if (page.captureIssue) {
       const rest = { ...page };
@@ -1660,14 +1721,6 @@ async function captureAttemptFromTab(
         completeness: page.completeness ?? "visible_only",
       };
     }
-    page = enrichXCaptureWithTitleFallback(page, tab?.title ?? null);
-    const mediaResults = await browser.scripting.executeScript({
-      target: { tabId },
-      func: detectMediaInPage,
-    });
-    const mediaDescriptor = mediaResults[0]?.result as MediaDescriptor | undefined;
-    page = attachDetectedMedia(page, mediaDescriptor);
-    page = await upgradeBrowserSessionMedia(tabId, tabURL, page);
   }
 
   if (!page?.text) throw new Error("CAPTURE_CONTENT_EMPTY");
@@ -1819,19 +1872,35 @@ export type LiveRoomInfo =
       options: Array<{ quality: LiveQualityKey; label: string; container: "flv" | "hls" }>;
       recommended: LiveQualityKey;
     }
-  | { ok: false; code: "not_live" | "read_failed" | "no_stream" };
+  | { ok: false; code: "not_live" | "read_failed" | "no_stream" | "webrtc_only" };
 
 export type LiveRecordingStartResult =
   | { ok: true; recordingID: string; quality: LiveQualityKey; qualityLabel: string }
   | { ok: false; code: string };
 
 /** 注入打包后的解析脚本；返回值里只有房间信息和地址，没有正文。 */
-type LivePlatformKey = "douyin" | "xiaohongshu";
+type LivePlatformKey = "douyin" | "xiaohongshu" | "generic";
+
+async function readGenericMediaResult(tabId: number): Promise<GenericPageMediaResult | null> {
+  try {
+    const results = await browser.scripting.executeScript({
+      target: { tabId, frameIds: [0] },
+      files: ["/generic-live.js"],
+      world: "MAIN",
+    });
+    return (results[0]?.result as GenericPageMediaResult | null | undefined) ?? null;
+  } catch {
+    return null;
+  }
+}
 
 async function readLiveRoom(
   tabId: number,
   platform: LivePlatformKey,
 ): Promise<DouyinLiveRoom | null> {
+  if (platform === "generic") {
+    return (await readGenericMediaResult(tabId))?.liveRoom ?? null;
+  }
   const attempts = platform === "xiaohongshu" ? 10 : 3;
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 800));
@@ -1843,7 +1912,7 @@ async function readLiveRoom(
 
 async function readLiveRoomOnce(
   tabId: number,
-  platform: LivePlatformKey,
+  platform: Exclude<LivePlatformKey, "generic">,
 ): Promise<DouyinLiveRoom | null> {
   try {
     const results = await browser.scripting.executeScript({
@@ -1869,9 +1938,18 @@ export async function liveRoomInfo(tabId: number): Promise<LiveRoomInfo> {
   const tab = await browser.tabs.get(tabId).catch(() => undefined);
   const platform = livePlatformForURL(tab?.url);
   if (!platform) return { ok: false, code: "not_live" };
-  const room = await readLiveRoom(tabId, platform);
-  if (!room) return { ok: false, code: "no_stream" };
-  const options = pickQualityOptions(room.variants).map((variant) => ({
+  let room: DouyinLiveRoom | null = null;
+  if (platform === "generic") {
+    const probed = await readGenericMediaResult(tabId);
+    room = probed?.liveRoom ?? null;
+    if (!room) {
+      return probed?.hasWebRTC ? { ok: false, code: "webrtc_only" } : { ok: false, code: "not_live" };
+    }
+  } else {
+    room = await readLiveRoom(tabId, platform);
+    if (!room) return { ok: false, code: "no_stream" };
+  }
+  const options = pickQualityOptions(room.variants, platform).map((variant) => ({
     quality: variant.quality,
     label: liveQualityLabel(variant),
     container: variant.container,
@@ -1893,6 +1971,7 @@ function livePlatformForURL(rawURL: string | undefined): LivePlatformKey | null 
   if (!rawURL) return null;
   if (isDouyinLiveURL(rawURL)) return "douyin";
   if (isXiaohongshuLiveURL(rawURL)) return "xiaohongshu";
+  if (isGenericMediaCapableURL(rawURL)) return "generic";
   return null;
 }
 
@@ -1917,6 +1996,11 @@ export async function startLiveRecording(
   if (!room) return { ok: false, code: "LIVE_STREAM_NOT_FOUND" };
   const selected = selectLiveVariant(room.variants, quality, platform);
   if (!selected) return { ok: false, code: "LIVE_STREAM_NOT_FOUND" };
+  const referer = platform === "xiaohongshu"
+    ? XIAOHONGSHU_LIVE_REFERER
+    : platform === "douyin"
+      ? DOUYIN_LIVE_REFERER
+      : genericOriginReferer(room.pageURL);
   const message: LiveRecordingMessage = {
     kind: "liveRecording",
     version: 1,
@@ -1933,7 +2017,7 @@ export async function startLiveRecording(
     quality: selected.quality,
     variants: room.variants,
     requestHeaders: {
-      referer: platform === "xiaohongshu" ? XIAOHONGSHU_LIVE_REFERER : DOUYIN_LIVE_REFERER,
+      ...(referer ? { referer } : {}),
       userAgent: LIVE_BROWSER_USER_AGENT,
     },
   };

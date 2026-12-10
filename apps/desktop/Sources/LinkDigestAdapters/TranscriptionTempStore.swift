@@ -56,13 +56,21 @@ public final class TranscriptionTempStore: @unchecked Sendable {
   private let fileManager: FileManager
   private let removeItem: @Sendable (URL) throws -> Void
   private let availableDiskBytes: @Sendable (URL) throws -> Int64
+  private let ffmpegExecutableProvider: @Sendable () -> URL?
+  private let hlsAdmitURL: (@Sendable (URL) async throws -> Void)?
+
+  private static let browserUserAgent =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+    + "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 
   public init(
     applicationSupportRoot: URL,
     resources: any SafeResourceFetching,
     fileManager: FileManager = .default,
     removeItem: (@Sendable (URL) throws -> Void)? = nil,
-    availableDiskBytes: (@Sendable (URL) throws -> Int64)? = nil
+    availableDiskBytes: (@Sendable (URL) throws -> Int64)? = nil,
+    ffmpegExecutableProvider: (@Sendable () -> URL?)? = nil,
+    hlsAdmitURL: (@Sendable (URL) async throws -> Void)? = nil
   ) {
     root = applicationSupportRoot.appendingPathComponent("LinkDigest/TranscriptionTemp", isDirectory: true)
     self.resources = resources
@@ -77,6 +85,8 @@ public final class TranscriptionTempStore: @unchecked Sendable {
         ?? values.volumeAvailableCapacity.map(Int64.init)
         ?? Int64.max
     }
+    self.ffmpegExecutableProvider = ffmpegExecutableProvider ?? { HLSStreamDownloader.defaultFFmpegExecutable() }
+    self.hlsAdmitURL = hlsAdmitURL
   }
 
   public var tempRoot: URL { root }
@@ -105,8 +115,8 @@ public final class TranscriptionTempStore: @unchecked Sendable {
   ) async throws -> TranscriptionTempFile {
     // B 站 DASH 等拆轨源：ephemeralPlaybackURL 只有画面，companionAudioURL 才是
     // 可导出的音轨。有伴随音轨时只下音频——既修转写失败，也把临时占用从整段
-    // 视频降到音频。合流 mp4（抖音/微信/X）没有独立音轨，仍走主播放地址。
-    guard descriptor.kind == .directFile,
+    // 视频降到音频。合流 mp4（抖音/微信/X）或泛网页 HLS 仍走主播放地址。
+    guard descriptor.kind == .directFile || descriptor.kind == .hls,
           descriptor.transcriptionCapability != .unavailable
     else { throw MediaDownloadError.invalidURL }
     let rawURL = overrideAudioURL ?? Self.preferredTranscriptionSourceURL(descriptor)
@@ -130,24 +140,48 @@ public final class TranscriptionTempStore: @unchecked Sendable {
         let referer = Self.publicReferer(descriptor.pageURL) ?? "https://www.douyin.com/"
         headers["Referer"] = referer
         headers["Origin"] = "https://www.douyin.com"
-      }
-      // 实测 `*.bilivideo.com` 无 Referer 一律 403，带站点根 Referer 即 206。
-      if descriptor.platform == "bilibili" {
+      } else if descriptor.platform == "bilibili" {
+        // 实测 `*.bilivideo.com` 无 Referer 一律 403，带站点根 Referer 即 206。
         headers["Referer"] = "https://www.bilibili.com/"
+      } else if let origin = VideoMediaDownloader.originReferer(from: descriptor.pageURL) {
+        headers["Referer"] = origin.referer
+        headers["Origin"] = origin.origin
       }
-      let response = try await resources.fetchResource(.init(
-        url: remoteURL,
-        headers: headers,
-        byteLimit: Self.maxBytes
-      ))
-      try Task.checkCancellation()
-      guard (200...299).contains(response.statusCode) else { throw MediaDownloadError.responseStatus }
-      guard !response.body.isEmpty else { throw MediaDownloadError.emptyBody }
-      guard response.body.count <= Self.maxBytes else { throw MediaDownloadError.responseTooLarge }
-      let ext = try LocalMediaStore.validatedContainer(body: response.body, contentType: response.contentType)
-      try assertDiskSpace(forByteCount: response.body.count)
-      let fileURL = directory.appendingPathComponent("media.\(ext)", isDirectory: false)
-      try response.body.write(to: fileURL, options: [.atomic])
+
+      let fileURL: URL
+      if descriptor.kind == .hls || remoteURL.path.lowercased().hasSuffix(".m3u8") {
+        guard let ffmpegURL = ffmpegExecutableProvider() else {
+          throw MediaDownloadError.unsupportedContainer
+        }
+        let targetURL = directory.appendingPathComponent("media.mp4", isDirectory: false)
+        let size = try await HLSStreamDownloader.downloadToMP4(
+          from: remoteURL,
+          to: targetURL,
+          userAgent: Self.browserUserAgent,
+          referer: headers["Referer"],
+          byteLimit: Self.maxBytes,
+          ffmpegURL: ffmpegURL,
+          admitURL: hlsAdmitURL
+        )
+        _ = try LocalMediaStore.validatedContainer(fileAt: targetURL, contentType: "video/mp4")
+        try assertDiskSpace(forByteCount: Int(clamping: size))
+        fileURL = targetURL
+      } else {
+        let response = try await resources.fetchResource(.init(
+          url: remoteURL,
+          headers: headers,
+          byteLimit: Self.maxBytes
+        ))
+        try Task.checkCancellation()
+        guard (200...299).contains(response.statusCode) else { throw MediaDownloadError.responseStatus }
+        guard !response.body.isEmpty else { throw MediaDownloadError.emptyBody }
+        guard response.body.count <= Self.maxBytes else { throw MediaDownloadError.responseTooLarge }
+        let ext = try LocalMediaStore.validatedContainer(body: response.body, contentType: response.contentType)
+        try assertDiskSpace(forByteCount: response.body.count)
+        let targetURL = directory.appendingPathComponent("media.\(ext)", isDirectory: false)
+        try response.body.write(to: targetURL, options: [.atomic])
+        fileURL = targetURL
+      }
       try Task.checkCancellation()
 
       let verifiedDuration = try await verifiedDurationSeconds(fileURL: fileURL)

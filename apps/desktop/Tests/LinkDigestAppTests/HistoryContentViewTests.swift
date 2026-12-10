@@ -690,10 +690,13 @@ final class HistoryContentViewTests: XCTestCase {
       )
     )
     XCTAssertTrue(CurrentCaptureMediaPreview.isFavoriteEligible(direct))
-    XCTAssertFalse(CurrentCaptureMediaPreview.isFavoriteEligible(hls))
+    XCTAssertTrue(CurrentCaptureMediaPreview.isFavoriteEligible(hls))
+    XCTAssertEqual(CurrentCaptureMediaPreview.favoriteMedia(hls)?.isHLS, true)
+    let sessionOnly = mediaDescriptor(kind: .browserSessionOnly, playbackURL: nil, failureReason: .blobOrMSE)
+    XCTAssertFalse(CurrentCaptureMediaPreview.isFavoriteEligible(sessionOnly))
     XCTAssertEqual(
-      CurrentCaptureMediaPreview.favoriteUnavailableMessage(hls),
-      "这种在线视频流暂时不能存到本机，现在可以先在这里看。"
+      CurrentCaptureMediaPreview.favoriteUnavailableMessage(sessionOnly),
+      "这个视频只能在原网页里看，不能存到本机。"
     )
   }
 
