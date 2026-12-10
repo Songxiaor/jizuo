@@ -14,6 +14,7 @@ struct HistoryContentView: View {
   @ObservedObject var browserSupport: BrowserSupportViewModel
   @ObservedObject var sessionMediaPlayback: SessionMediaPlaybackController
   var liveRecording: LiveRecordingController? = nil
+  var webLoginCapture: GenericWebCaptureController? = nil
   @EnvironmentObject private var localImport: LocalImportController
   @Environment(\.openSettings) private var openSettings
   @Environment(\.openWindow) private var openWindow
@@ -835,7 +836,13 @@ struct HistoryContentView: View {
           autoMindMap: providerSettings.autoMindMapNewCaptures,
           mayAutoTidyVideoTranscript: providerSettings.autoTranscribeNewCaptures
             && providerSettings.autoTidyTranscription
-        )
+        ),
+        onOpenWebLoginCapture: webLoginCapture.map { controller in
+          { url in
+            manualLink.dismiss()
+            controller.open(url: url)
+          }
+        }
       )
     }
     .sheet(item: $douyinProfileImportRequest) { request in
@@ -897,6 +904,9 @@ struct HistoryContentView: View {
     Menu {
       Button(action: manualLink.open) { Label("添加链接（⌘N）", systemImage: "link") }
       Button(action: manualLink.readClipboardAndOpen) { Label("粘贴链接（⇧⌘V）", systemImage: "doc.on.clipboard") }
+      if let webLoginCapture {
+        Button { webLoginCapture.open() } label: { Label("网页登录采集…", systemImage: "macwindow.badge.plus") }
+      }
       Button { presentDouyinProfileImport() } label: { Label("添加博主主页", systemImage: "person.crop.circle.badge.plus") }
       Divider()
       Button { localImport.chooseFiles() } label: { Label("导入文件…（⇧⌘I）", systemImage: "folder.badge.plus") }
@@ -3896,6 +3906,9 @@ struct HistoryContentView: View {
         },
         openSettings: { openSettings() },
         openRecapture: { manualLink.openForRecapture($0) },
+        openWebLoginCapture: webLoginCapture.map { controller in
+          { url in controller.open(url: url) }
+        },
         remotePreviewPlayback: remotePreviewPlayback,
         sessionMediaPlayback: sessionMediaPlayback
       )
@@ -4764,6 +4777,7 @@ private struct HistoryDetailView: View, Equatable {
   let toggleFocusReading: () -> Void
   let openSettings: () -> Void
   let openRecapture: (String) -> Void
+  var openWebLoginCapture: ((String) -> Void)? = nil
   /// 与列表预热共享：选中当前抓取时已开始 prepare，详情卡复用同一 controller。
   @ObservedObject var remotePreviewPlayback: RemotePreviewPlayerController
   @ObservedObject var sessionMediaPlayback: SessionMediaPlaybackController
@@ -10304,15 +10318,23 @@ private struct HistoryDetailView: View, Equatable {
         let webOpenAvailable = Self.isWebURL(originalPageURL ?? sourceURL)
         if isLoginWall {
           HStack(spacing: DesignTokens.Space.sm) {
-            Label("当前存到的是网站登录页，不是正文。请在浏览器登录后点扩展重抓。", systemImage: "lock.shield")
+            Label("当前存到的是网站登录页，不是正文。可直接在汲作内登录采集，或去浏览器用扩展重抓。", systemImage: "lock.shield")
               .themedFont(.subheadline)
               .foregroundStyle(theme.warning)
             Spacer(minLength: 0)
+            if webOpenAvailable, let openWebLoginCapture {
+              Button("在汲作内登录采集") { openWebLoginCapture(originalPageURL ?? sourceURL) }
+                .buttonStyle(.borderedProminent)
+                .tint(theme.accent)
+                .controlSize(.small)
+                .help("在内置登录窗口打开此页，登录后自动探测视频流并下载/录制")
+                .accessibilityIdentifier("capture-login-wall-open-inapp")
+            }
             if webOpenAvailable {
-              Button("去浏览器登录重抓") { openSourceURL() }
+              Button("去浏览器打开") { openSourceURL() }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .help("在浏览器里打开原页登录，再点右上角汲作扩展保存完整正文或视频")
+                .help("在外部浏览器里打开原页登录，再点右上角汲作扩展保存")
                 .accessibilityIdentifier("capture-login-wall-open-browser")
             }
           }

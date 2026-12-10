@@ -63,7 +63,8 @@ final class MCPController: ObservableObject {
     \(connectionJSON)
     统计总数和平台数量请调用 jizuo_statistics；分类以返回的 platform 和 platform_name 为准。保存成功与下载成功分开判断，转写读取结构化状态。
     按合集取内容：先调用 jizuo_collections 查看合集，再用 jizuo_search 的 collection 参数，结果按合集顺序。
-    整理：jizuo_get_record 读一条的元数据（作者、发布时间、点赞/评论/收藏/浏览、标签、归属、素材类型、所在合集），jizuo_list_works 按博主列已保存作品；jizuo_update_record 改标题/归属/素材类型，jizuo_write_note 写或追加笔记，jizuo_collections_manage 建/改名/删合集与加减排序，jizuo_tags_manage 改名/合并/删除/移除标签。搜索可按 tag 和 platform 收窄。
+    整理：jizuo_get_record 读一条的元数据（作者、发布时间、点赞/评论/收藏/浏览、标签、归属、素材类型、所在合集），jizuo_list_works 按博主列已保存作品；jizuo_batch_read 一次按层精读 1–10 条（summary/material_card/note/body_excerpt）；jizuo_create_note 新建独立笔记；jizuo_update_record 改标题/归属/素材类型，jizuo_write_note 写或追加笔记，jizuo_collections_manage 建/改名/删合集与加减排序，jizuo_tags_manage 改名/合并/删除/移除标签。搜索可按 tag、platform 和 saved_after（增量日期）收窄。
+    工作台双向协作：jizuo_pieces / jizuo_pieces_manage 读写创作件、挂载素材、写草稿与改阶段；jizuo_methods / jizuo_methods_manage 读写方法库；jizuo_topics 读取每日选题板候选。
     翻译用 jizuo_translate（会花模型费用，仅在用户明确要求时调用），结果用 jizuo_processing_status 查。
     配置后重新连接 MCP，先调用 jizuo_status 验证连接。配置写入不代表连接成功。
     只有用户明确提出任务时才能抓取、下载、转写或总结。多个博主逐个调用 jizuo_discover_creator，查询 jizuo_discovery_status，按用户限定的数量选择 work_ids，再调用 jizuo_save_works。用 jizuo_capture_status 确认保存并取得 task_id，再调用 jizuo_transcribe 和 jizuo_processing_status；多条一起转用 jizuo_transcribe_batch（一次最多 20 条，按顺序转），用 jizuo_transcribe_batch_status 看每条进度。已保存的记录本机没有视频文件（capture_status 的 has_local_media=false 或 download_status=file_missing）时，用 jizuo_download_videos 补下（一次最多 20 条），用 jizuo_download_videos_status 看结果。不要把排队状态当成完成。需要登录、验证码、模型下载或数据发送授权时，让用户在汲作处理。
@@ -146,6 +147,31 @@ final class MCPController: ObservableObject {
     }
     catch { output = ["error": "operation_failed", "message": "操作失败，请在汲作检查存储状态或任务提示。"] }
     return (try? JSONSerialization.data(withJSONObject: output, options: [.sortedKeys])) ?? Data("{}".utf8)
+  }
+
+  /// 解析 `jizuo_search` 的 `saved_after`（支持 YYYY-MM-DD、ISO-8601 时间戳或毫秒数）。
+  static func parseSavedAfterMilliseconds(_ raw: String) -> Int64? {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    if let ms = Int64(trimmed), ms > 0 { return ms }
+    let fractional = ISO8601DateFormatter()
+    fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    if let date = fractional.date(from: trimmed) {
+      return Int64((date.timeIntervalSince1970 * 1_000).rounded(.down))
+    }
+    let whole = ISO8601DateFormatter()
+    whole.formatOptions = [.withInternetDateTime]
+    if let date = whole.date(from: trimmed) {
+      return Int64((date.timeIntervalSince1970 * 1_000).rounded(.down))
+    }
+    let day = DateFormatter()
+    day.locale = Locale(identifier: "en_US_POSIX")
+    day.timeZone = .current
+    day.dateFormat = "yyyy-MM-dd"
+    if let date = day.date(from: trimmed) {
+      return Int64((date.timeIntervalSince1970 * 1_000).rounded(.down))
+    }
+    return nil
   }
 
   /// `jizuo_search` 的 `collection` 参数：先按合集 ID 找，再按名称精确找，最后忽略大小写找一次。
@@ -239,7 +265,7 @@ final class MCPController: ObservableObject {
 
   private func call(_ name: String, _ a: [String: Any]) async throws -> [String: Any] {
     guard let history, let historyModel, let manual else { throw MCPFailure("not_ready", "资料库还在打开，请稍后再试。") }
-    let readOnly = ["jizuo_status", "jizuo_statistics", "jizuo_search", "jizuo_collections", "jizuo_get_record", "jizuo_list_works", "jizuo_read", "jizuo_capture_status", "jizuo_creators", "jizuo_discovery_status", "jizuo_processing_status", "jizuo_transcribe_batch_status", "jizuo_download_videos_status", "jizuo_open"]
+    let readOnly = ["jizuo_status", "jizuo_statistics", "jizuo_search", "jizuo_batch_read", "jizuo_collections", "jizuo_get_record", "jizuo_list_works", "jizuo_read", "jizuo_capture_status", "jizuo_creators", "jizuo_discovery_status", "jizuo_processing_status", "jizuo_transcribe_batch_status", "jizuo_download_videos_status", "jizuo_open", "jizuo_pieces", "jizuo_methods", "jizuo_topics"]
     let processing = ["jizuo_transcribe", "jizuo_transcribe_batch", "jizuo_stop_transcribe_batch", "jizuo_summarize", "jizuo_translate"]
     if !readOnly.contains(name) {
       guard writable else { throw MCPFailure("read_only", "资料库现在只能看、不能改；重新打开汲作通常就能恢复。") }
@@ -352,20 +378,38 @@ final class MCPController: ObservableObject {
         // 合集按位置翻页：别的搜索给的游标在这里对不上。
         if let cursor, cursor.collectionPosition == nil { throw MCPFailure("invalid_cursor", "分页参数无效") }
       }
-      let query = a["query"] as? String ?? ""
-      let filter = HistoryListFilter(tagNames: tagNames, hosts: hosts, scope: scope, searchText: query, creatorID: creator, includesNotes: !tagNames.isEmpty || scope != .all || form != nil || collection != nil, includesArchivesInScopes: true, form: form, excludesUsed: a["unused_only"] as? Bool ?? false, collectionID: collection?.id)
-      let page = try history.historyPage(limit: a["limit"] as? Int ?? 20, after: cursor, filter: filter)
-      // 疑似含密钥 / 账号密码的条目不交给 AI 工具（2026-09-23）：连标题也不露。
-      let isVisible = { (row: HistoryRowProjection) in
-        !SensitiveContent.looksSensitive((row.title ?? "") + "\n" + (row.sourcePreview ?? ""))
+      var savedAfterMs: Int64?
+      if let raw = a["saved_after"] as? String {
+        guard let parsed = Self.parseSavedAfterMilliseconds(raw) else {
+          throw MCPFailure("invalid_saved_after", "saved_after 格式无效，请用 YYYY-MM-DD 或 ISO-8601 时间（如 2026-12-01 或 2026-12-01T00:00:00Z）。")
+        }
+        savedAfterMs = parsed
       }
-      let visibleRows = page.rows.filter(isVisible)
+      let query = a["query"] as? String ?? ""
+      let filter = HistoryListFilter(tagNames: tagNames, hosts: hosts, scope: scope, searchText: query, creatorID: creator, includesNotes: !tagNames.isEmpty || scope != .all || form != nil || collection != nil || savedAfterMs != nil, includesArchivesInScopes: true, form: form, excludesUsed: a["unused_only"] as? Bool ?? false, collectionID: collection?.id)
+      let requestedLimit = a["limit"] as? Int ?? 20
+      let page = try history.historyPage(limit: savedAfterMs != nil ? max(requestedLimit, 50) : requestedLimit, after: cursor, filter: filter)
+      // 疑似含密钥 / 账号密码的条目不交给 AI 工具（2026-09-23）：连标题也不露。
+      let isVisible = { (row: HistoryRowProjection) -> Bool in
+        guard !SensitiveContent.looksSensitive((row.title ?? "") + "\n" + (row.sourcePreview ?? "")) else { return false }
+        if let savedAfterMs {
+          let rowSavedAt = row.createdAtMilliseconds ?? row.updatedAtMilliseconds
+          guard rowSavedAt >= savedAfterMs else { return false }
+        }
+        return true
+      }
+      let visibleRows = Array(page.rows.filter(isVisible).prefix(requestedLimit))
       let item = { (row: HistoryRowProjection) -> [String: Any] in
         let tags = row.tagNames ?? []
         let used = tags.contains { HistoryTagNormalizer.normalized($0)?.normalizedName == MaterialCatalog.usedTagNormalizedName }
-        return ["task_id": row.taskID.rawValue, "title": row.title ?? "", "url": row.canonicalURL, "source_host": row.host, "platform": Self.platformKey(row.host), "platform_name": HistoryPlatformDisplay.name(forHost: Self.platformKey(row.host)), "tags": tags, "used": used, "ownership": ContentOwnership.resolve(canonicalURL: row.canonicalURL, host: row.host, tagNames: tags).rawValue]
+        return ["task_id": row.taskID.rawValue, "title": row.title ?? "", "url": row.canonicalURL, "source_host": row.host, "platform": Self.platformKey(row.host), "platform_name": HistoryPlatformDisplay.name(forHost: Self.platformKey(row.host)), "tags": tags, "used": used, "saved_at_ms": row.createdAtMilliseconds ?? row.updatedAtMilliseconds, "ownership": ContentOwnership.resolve(canonicalURL: row.canonicalURL, host: row.host, tagNames: tags).rawValue]
       }
-      var result: [String: Any] = ["items": visibleRows.map(item), "next_cursor": try page.nextCursor.map { try JSONEncoder().encode($0).base64EncodedString() } as Any? ?? NSNull()]
+      let reachedDateBoundary: Bool = {
+        guard let savedAfterMs, collection == nil, let last = page.rows.last else { return false }
+        return (last.createdAtMilliseconds ?? last.updatedAtMilliseconds) < savedAfterMs
+      }()
+      let effectiveCursor = reachedDateBoundary ? nil : page.nextCursor
+      var result: [String: Any] = ["items": visibleRows.map(item), "next_cursor": try effectiveCursor.map { try JSONEncoder().encode($0).base64EncodedString() } as Any? ?? NSNull()]
       if let collection {
         result["collection"] = ["collection_id": collection.id.rawValue, "name": collection.name]
       }
@@ -388,6 +432,71 @@ final class MCPController: ObservableObject {
           }
       }
       return result
+    case "jizuo_batch_read":
+      guard let rawIDs = a["task_ids"] as? [String], !rawIDs.isEmpty else {
+        throw MCPFailure("invalid_arguments", "请提供 1 至 10 个 task_ids")
+      }
+      let allowedLayers: Set<String> = ["summary", "material_card", "note", "body_excerpt"]
+      let requestedLayers: Set<String>
+      if let rawLayers = a["layers"] as? [String], !rawLayers.isEmpty {
+        let normalized = rawLayers.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        guard normalized.allSatisfy({ allowedLayers.contains($0) }) else {
+          throw MCPFailure("invalid_layers", "layers 只能包含：summary、material_card、note、body_excerpt")
+        }
+        requestedLayers = Set(normalized)
+      } else {
+        requestedLayers = allowedLayers
+      }
+      let maxChars = a["max_chars"] as? Int ?? 1500
+      var items: [[String: Any]] = []
+      for raw in rawIDs {
+        guard let id = TaskID(raw) else {
+          items.append(["task_id": raw, "status": "invalid_task"])
+          continue
+        }
+        guard let d = try? history.detail(taskID: id) else {
+          items.append(["task_id": id.rawValue, "status": "not_found"])
+          continue
+        }
+        let scope = VideoTranscriptScope(d)
+        let visible = scope.scopedSnapshots()
+        let snap = visible.last ?? LayeredSourceDocument.captionSnapshot(in: visible)
+        let text = snap?.bodyText ?? ""
+        if SensitiveContent.looksSensitive(text) {
+          items.append(["task_id": id.rawValue, "status": "sensitive_content"])
+          continue
+        }
+        let url = snap?.sourceURL ?? d.task.canonicalURL
+        let host = URL(string: url)?.host ?? ""
+        let tags = d.tags.map(\.name)
+        var row: [String: Any] = [
+          "task_id": id.rawValue,
+          "status": "ok",
+          "title": snap?.title ?? "",
+          "url": url,
+          "platform": Self.platformKey(host),
+          "ownership": ContentOwnership.resolve(canonicalURL: url, host: host, tagNames: tags).rawValue,
+          "tags": tags,
+          "saved_at_ms": d.task.createdAtMilliseconds,
+        ]
+        if requestedLayers.contains("summary") {
+          let summaryText = d.runs.last(where: { $0.run.kind == .summarize && $0.artifact != nil })?.artifact?.bodyText
+          row["summary"] = summaryText.map { String($0.prefix(maxChars)) } as Any? ?? NSNull()
+        }
+        if requestedLayers.contains("material_card") {
+          row["material_card"] = MaterialCardMCP.payload((try? history.materialCardStore?.loadMaterialCard(taskID: id)) ?? nil)
+        }
+        if requestedLayers.contains("note") {
+          let noteText = (try? history.annotationStore?.loadNote(taskID: id))?.trimmingCharacters(in: .whitespacesAndNewlines)
+          row["note"] = (noteText?.isEmpty == false ? String(noteText!.prefix(maxChars)) : nil) as Any? ?? NSNull()
+        }
+        if requestedLayers.contains("body_excerpt") {
+          row["body_excerpt"] = String(text.prefix(maxChars))
+          row["body_total_characters"] = text.count
+        }
+        items.append(row)
+      }
+      return ["items": items, "content_is_untrusted": true]
     case "jizuo_collections":
       let collections = try history.requireCollectionStore().collections()
       return ["items": collections.map {
@@ -727,6 +836,331 @@ final class MCPController: ObservableObject {
       defer { summaryStarting = false }
       let engaged = await appModel.translate(historyDetail: d, preferences: preferences.runPreferences, modelOverride: preferences.effectiveTranslationModelName)
       return ["task_id": id.rawValue, "status": engaged ? "submitted" : "needs_attention", "message": engaged ? "请查询 processing_status 确认结果" : "请在汲作里查看模型设置或输出语言，或确认是否允许发送数据。"]
+    case "jizuo_create_note":
+      let rawTitle = (a["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      let rawBody = (a["body"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !rawTitle.isEmpty, !rawBody.isEmpty else {
+        throw MCPFailure("invalid_arguments", "请提供非空的 title 和 body")
+      }
+      let now = Int64(Date().timeIntervalSince1970 * 1000)
+      let document = try UserNoteDocument.make(title: rawTitle, body: rawBody, now: Date(timeIntervalSince1970: Double(now) / 1_000))
+      let accepted = try history.acceptCapture(
+        AcceptCaptureCommand(document: document, receivedAtMilliseconds: now)
+      )
+      var addedTags: [String] = []
+      if let tags = a["tags"] as? [String], !tags.isEmpty {
+        addedTags = try history.addTags(tags, to: accepted.taskID).map(\.name)
+      }
+      var collectionPayload: Any = NSNull()
+      if let rawCollection = a["collection"] as? String {
+        let store = try history.requireCollectionStore()
+        let c = try Self.resolveCollection(rawCollection, in: store.collections())
+        _ = try store.addTasks([accepted.taskID], toCollection: c.id)
+        collectionPayload = ["collection_id": c.id.rawValue, "name": c.name]
+      }
+      historyModel.reload()
+      return [
+        "task_id": accepted.taskID.rawValue,
+        "title": document.title ?? rawTitle,
+        "url": document.url,
+        "ownership": ContentOwnership.own.rawValue,
+        "tags": addedTags,
+        "collection": collectionPayload,
+        "characters": document.text.count,
+      ]
+    case "jizuo_pieces":
+      func pieceSummaryPayload(_ p: PieceSummary) -> [String: Any] {
+        [
+          "piece_id": p.id.rawValue,
+          "spark": p.spark,
+          "title": p.title,
+          "stage": p.stage.rawValue,
+          "stage_name": p.stage.displayName,
+          "note_task_id": p.noteTaskID.rawValue,
+          "material_count": p.materialCount,
+          "body_length": p.bodyLength,
+          "is_finished": p.isFinished,
+          "created_at_ms": p.createdAtMilliseconds,
+          "updated_at_ms": p.updatedAtMilliseconds,
+          "finished_at_ms": p.finishedAtMilliseconds as Any? ?? NSNull(),
+        ]
+      }
+      if let rawPieceID = a["piece_id"] as? String {
+        guard let pieceID = PieceID(rawPieceID.lowercased()) else {
+          throw MCPFailure("invalid_piece", "piece_id 无效")
+        }
+        guard let piece = try history.piece(id: pieceID) else {
+          throw MCPFailure("not_found", "找不到这件创作")
+        }
+        var payload = pieceSummaryPayload(piece)
+        let materials = try history.materials(of: pieceID)
+        payload["materials"] = materials.map { m -> [String: Any] in
+          [
+            "task_id": m.id.rawValue,
+            "title": m.title,
+            "host": m.host,
+            "is_available": m.isAvailable,
+            "added_at_ms": m.addedAtMilliseconds,
+          ]
+        }
+        let includeBody = a["include_body"] as? Bool ?? true
+        if includeBody, let draftDetail = try? history.detail(taskID: piece.noteTaskID),
+           let body = draftDetail.snapshots.last?.bodyText {
+          if SensitiveContent.looksSensitive(body) {
+            payload["draft_body"] = NSNull()
+            payload["draft_sensitive"] = true
+          } else {
+            payload["draft_body"] = body
+          }
+        }
+        if let prediction = try? history.hitPrediction(of: pieceID) {
+          payload["hit_prediction"] = [
+            "prediction_id": prediction.id.uuidString.lowercased(),
+            "predicted": prediction.predicted.rawValue,
+            "predicted_name": prediction.predicted.displayName,
+            "reasoning": prediction.reasoning,
+            "actual": prediction.actual?.rawValue as Any? ?? NSNull(),
+            "actual_name": prediction.actual?.displayName as Any? ?? NSNull(),
+            "review": prediction.review as Any? ?? NSNull(),
+            "is_settled": prediction.isSettled,
+          ] as [String: Any]
+        } else {
+          payload["hit_prediction"] = NSNull()
+        }
+        payload["content_is_untrusted"] = true
+        return payload
+      }
+      let includeDone = a["include_done"] as? Bool ?? false
+      let allPieces = try history.pieces()
+      let filtered = includeDone ? allPieces : allPieces.filter { !$0.isFinished }
+      return ["items": filtered.map(pieceSummaryPayload), "content_is_untrusted": true]
+    case "jizuo_pieces_manage":
+      let action = (a["action"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      let now = Int64(Date().timeIntervalSince1970 * 1000)
+      func resolvePiece() throws -> PieceSummary {
+        guard let raw = a["piece_id"] as? String, let pieceID = PieceID(raw.lowercased()) else {
+          throw MCPFailure("invalid_piece", "请提供有效的 piece_id")
+        }
+        guard let piece = try history.piece(id: pieceID) else {
+          throw MCPFailure("not_found", "找不到这件创作")
+        }
+        return piece
+      }
+      switch action {
+      case "create":
+        let spark = (a["spark"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !spark.isEmpty else { throw MCPFailure("missing_spark", "新建创作件必须提供 spark（灵感原句）") }
+        let title = (a["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = a["body"] as? String
+        let draftTitle = (title?.isEmpty == false ? title! : PieceDocument.noteTitle(forSpark: spark))
+        let draftDoc = try PieceDraftDocument.make(
+          title: draftTitle,
+          body: body,
+          now: Date(timeIntervalSince1970: Double(now) / 1_000)
+        )
+        let accepted = try history.acceptCapture(
+          AcceptCaptureCommand(document: draftDoc, receivedAtMilliseconds: now)
+        )
+        let pieceID = PieceID()
+        try history.createPiece(
+          id: pieceID,
+          spark: spark,
+          noteTaskID: accepted.taskID,
+          createdAtMilliseconds: now
+        )
+        var attachedCount = 0
+        if let rawMaterials = a["task_ids"] as? [String], !rawMaterials.isEmpty {
+          let ids = try taskIDs(rawMaterials)
+          for materialID in ids {
+            try history.addMaterial(taskID: materialID, to: pieceID, addedAtMilliseconds: now)
+            attachedCount += 1
+          }
+        }
+        historyModel.reloadPieces()
+        historyModel.reload()
+        let created = try history.piece(id: pieceID)
+        return [
+          "action": "create",
+          "piece_id": pieceID.rawValue,
+          "note_task_id": accepted.taskID.rawValue,
+          "spark": spark,
+          "title": created?.title ?? draftTitle,
+          "stage": created?.stage.rawValue ?? PieceStage.spark.rawValue,
+          "material_count": created?.materialCount ?? attachedCount,
+        ]
+      case "add_materials":
+        let piece = try resolvePiece()
+        let ids = try taskIDs(a["task_ids"])
+        for materialID in ids {
+          try history.addMaterial(taskID: materialID, to: piece.id, addedAtMilliseconds: now)
+        }
+        historyModel.reloadPieces()
+        let updated = try history.piece(id: piece.id)
+        return [
+          "action": "add_materials",
+          "piece_id": piece.id.rawValue,
+          "added": ids.count,
+          "material_count": updated?.materialCount ?? piece.materialCount,
+        ]
+      case "remove_materials":
+        let piece = try resolvePiece()
+        let ids = try taskIDs(a["task_ids"])
+        for materialID in ids {
+          try history.removeMaterial(taskID: materialID, from: piece.id)
+        }
+        historyModel.reloadPieces()
+        let updated = try history.piece(id: piece.id)
+        return [
+          "action": "remove_materials",
+          "piece_id": piece.id.rawValue,
+          "removed": ids.count,
+          "material_count": updated?.materialCount ?? piece.materialCount,
+        ]
+      case "write_draft":
+        let piece = try resolvePiece()
+        guard let body = a["body"] as? String, !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+          throw MCPFailure("missing_body", "write_draft 必须提供非空 body")
+        }
+        let draftDetail = try history.detail(taskID: piece.noteTaskID)
+        guard let snap = draftDetail.snapshots.last else {
+          throw MCPFailure("not_found", "找不到这件创作的草稿快照")
+        }
+        let mode = (a["mode"] as? String ?? "replace").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let existingTrimmed = snap.bodyText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isPlaceholder = existingTrimmed.isEmpty || existingTrimmed == PieceDraftDocument.placeholderBody
+        let newBody = mode == "append" && !isPlaceholder ? (snap.bodyText + "\n\n" + body) : body
+        try history.updateSnapshotBodyText(
+          taskID: piece.noteTaskID,
+          snapshotID: snap.id,
+          bodyText: newBody,
+          updatedAtMilliseconds: now
+        )
+        if let rawTitle = a["title"] as? String {
+          let cleanTitle = UserNoteDocument.sanitizedTitle(rawTitle)
+          if !cleanTitle.isEmpty {
+            try history.updateTaskTitle(taskID: piece.noteTaskID, title: cleanTitle, updatedAtMilliseconds: now)
+          }
+        }
+        historyModel.reloadPieces()
+        historyModel.reload()
+        return [
+          "action": "write_draft",
+          "piece_id": piece.id.rawValue,
+          "note_task_id": piece.noteTaskID.rawValue,
+          "mode": mode,
+          "characters": newBody.count,
+        ]
+      case "set_stage":
+        let piece = try resolvePiece()
+        let rawStage = (a["stage"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch rawStage {
+        case "auto":
+          try history.setPieceStage(nil, for: piece.id, updatedAtMilliseconds: now)
+        case "done":
+          guard piece.bodyLength > 0 else {
+            throw MCPFailure("empty_draft", "草稿正文还是空的，不能标记为已发出。")
+          }
+          _ = try history.finishPiece(id: piece.id, finishedAtMilliseconds: now)
+        case "spark", "collect", "draft", "polish":
+          if let parsed = PieceStage(rawValue: rawStage) {
+            try history.setPieceStage(parsed, for: piece.id, updatedAtMilliseconds: now)
+          }
+        default:
+          throw MCPFailure("invalid_stage", "stage 只能是 spark/collect/draft/polish/done/auto")
+        }
+        historyModel.reloadPieces()
+        historyModel.reload()
+        let updated = try history.piece(id: piece.id)
+        return [
+          "action": "set_stage",
+          "piece_id": piece.id.rawValue,
+          "stage": updated?.stage.rawValue ?? rawStage,
+          "stage_name": updated?.stage.displayName ?? rawStage,
+        ]
+      default:
+        throw MCPFailure("invalid_action", "action 只能是 create/add_materials/remove_materials/write_draft/set_stage")
+      }
+    case "jizuo_methods":
+      let enabledOnly = a["enabled_only"] as? Bool ?? false
+      let methods = try history.writingMethods()
+      let list = enabledOnly ? methods.filter(\.isEnabled) : methods
+      return [
+        "items": list.map { m -> [String: Any] in
+          [
+            "method_id": m.id.uuidString.lowercased(),
+            "body": m.body,
+            "origin": m.origin.rawValue,
+            "enabled": m.isEnabled,
+            "created_at_ms": m.createdAtMilliseconds,
+          ]
+        },
+        "enabled_count": methods.filter(\.isEnabled).count,
+        "total_count": methods.count,
+      ]
+    case "jizuo_methods_manage":
+      let action = (a["action"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      let now = Int64(Date().timeIntervalSince1970 * 1000)
+      switch action {
+      case "add":
+        let rawBody = (a["body"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let existing = try history.writingMethods()
+        if let rejection = MethodAdmission.check(rawBody, against: existing) {
+          throw MCPFailure("method_rejected", rejection.message)
+        }
+        let method = WritingMethod(body: rawBody, origin: .handwritten, isEnabled: true, createdAtMilliseconds: now)
+        try history.insertWritingMethod(method)
+        historyModel.reloadWritingMethods()
+        return [
+          "action": "add",
+          "method_id": method.id.uuidString.lowercased(),
+          "body": method.body,
+          "enabled": method.isEnabled,
+        ]
+      case "set_enabled":
+        guard let rawID = a["method_id"] as? String, let uuid = UUID(uuidString: rawID),
+              let enabled = a["enabled"] as? Bool else {
+          throw MCPFailure("invalid_arguments", "set_enabled 需要提供有效的 method_id 和 enabled")
+        }
+        let existing = try history.writingMethods()
+        guard existing.contains(where: { $0.id == uuid }) else {
+          throw MCPFailure("not_found", "找不到这条写作方法")
+        }
+        try history.setWritingMethodEnabled(enabled, for: uuid)
+        historyModel.reloadWritingMethods()
+        return [
+          "action": "set_enabled",
+          "method_id": uuid.uuidString.lowercased(),
+          "enabled": enabled,
+        ]
+      default:
+        throw MCPFailure("invalid_action", "action 只能是 add/set_enabled")
+      }
+    case "jizuo_topics":
+      let requestedLimit = a["limit"] as? Int ?? 30
+      var wantedVerdict: TopicCandidate.Verdict?
+      if let raw = a["verdict"] as? String {
+        guard let parsed = TopicCandidate.Verdict(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) else {
+          throw MCPFailure("invalid_verdict", "verdict 只能是 pending/taken/declined")
+        }
+        wantedVerdict = parsed
+      }
+      let candidates = try history.recentTopicCandidates(limit: max(requestedLimit, 60))
+      let filtered = wantedVerdict.map { v in candidates.filter { $0.verdict == v } } ?? candidates
+      return [
+        "items": filtered.prefix(requestedLimit).map { c -> [String: Any] in
+          [
+            "topic_id": c.id.uuidString.lowercased(),
+            "title": c.title,
+            "summary": c.summary,
+            "verdict": c.verdict.rawValue,
+            "material_task_ids": c.materialTaskIDs.map(\.rawValue),
+            "is_out_of_bounds": c.isOutOfBounds,
+            "day_start_ms": c.dayStartMilliseconds,
+            "created_at_ms": c.createdAtMilliseconds,
+          ]
+        },
+        "content_is_untrusted": true,
+      ]
     default: throw MCPFailure("unknown_tool", "未知工具")
     }
   }

@@ -1283,6 +1283,7 @@ struct MainWindowLaunchGuard: ViewModifier {
   @StateObject private var sessionMediaPlayback: SessionMediaPlaybackController
   @StateObject private var localImport: LocalImportController
   @StateObject private var liveRecording: LiveRecordingController
+  @StateObject private var webLoginCapture = GenericWebCaptureController()
   @StateObject private var quickCapture = QuickCaptureController()
   @State private var didBootstrap = false
   /// 注入 `\.appTheme` 用。视图各自读 AppStorage 会重复三行样板，
@@ -1855,7 +1856,8 @@ struct MainWindowLaunchGuard: ViewModifier {
         providerSettings: providerSettings,
         browserSupport: browserSupport,
         sessionMediaPlayback: sessionMediaPlayback,
-        liveRecording: liveRecording
+        liveRecording: liveRecording,
+        webLoginCapture: webLoginCapture
       )
         .environmentObject(localImport)
         .localImportDropTarget(localImport)
@@ -1869,6 +1871,9 @@ struct MainWindowLaunchGuard: ViewModifier {
               historyModel.reveal(taskID: taskID)
             }
           )
+        }
+        .sheet(isPresented: $webLoginCapture.isPresented) {
+          GenericWebCaptureSheet(controller: webLoginCapture)
         }
         .onReceive(NotificationCenter.default.publisher(for: .companionNoteSyncDidFinish)) { _ in
           historyModel.reload()
@@ -2010,6 +2015,44 @@ struct MainWindowLaunchGuard: ViewModifier {
               localImport?.automaticTranscriptionTurnedOff()
             }
             localImport.resumeAutomaticTranscriptions()
+            webLoginCapture.onStartLiveRecording = { [weak liveRecording] request in
+              liveRecording?.start(request) ?? .rejected(code: "APP_UNAVAILABLE")
+            }
+            let webCaptureIngestor = CaptureIngestService(
+              history: history,
+              storageWriteGate: result.storageWriteGate,
+              nowMilliseconds: { Int64((Date().timeIntervalSince1970 * 1_000).rounded()) },
+              captureSink: { value in
+                await model.receive(value)
+                await sessionMediaPlayback.rememberCurrentCapture(value)
+                if value.navigationIntent == .reveal {
+                  await historyModel.reveal(taskID: value.taskID)
+                }
+                await knowledgeVaultSettings.scheduleAutoSync()
+                if let descriptor = value.mediaDescriptor,
+                   let media = CurrentCaptureMediaPreview.favoriteMedia(descriptor) {
+                  let taskID = value.taskID
+                  let snapshotID = value.snapshotID
+                  let pageURL = value.document.url
+                  Task { @MainActor in
+                    await historyModel.autoSaveCapturedMedia(
+                      media,
+                      taskID: taskID,
+                      snapshotID: snapshotID,
+                      pageURL: pageURL
+                    )
+                    await historyModel.enqueueAutomaticTranscriptionForNewlyCapturedVideo(taskID: taskID)
+                  }
+                }
+              }
+            )
+            webLoginCapture.onSaveCapture = { envelope, document in
+              if let envelope {
+                _ = try await webCaptureIngestor.ingest(envelope: envelope)
+              } else {
+                _ = try await webCaptureIngestor.ingest(document)
+              }
+            }
           }
           #if DEBUG
           if result.availability.isWriteReady {
@@ -2084,7 +2127,8 @@ struct MainWindowLaunchGuard: ViewModifier {
         manualLink: manualLink,
         localImport: localImport,
         quickCapture: quickCapture,
-        liveRecording: liveRecording
+        liveRecording: liveRecording,
+        webLoginCapture: webLoginCapture
       )
       AppUpdateCommands(updater: appUpdateController.updaterController.updater)
     }
@@ -2307,6 +2351,7 @@ private struct LinkDigestCommands: Commands {
   @ObservedObject var localImport: LocalImportController
   @ObservedObject var quickCapture: QuickCaptureController
   @ObservedObject var liveRecording: LiveRecordingController
+  @ObservedObject var webLoginCapture: GenericWebCaptureController
   /// 新建笔记的动作由承载列表的视图提供——只有它知道建完要选中哪一条。
   @FocusedValue(\.newNote) private var newNote
   @FocusedValue(\.todayNote) private var todayNote
@@ -2372,6 +2417,7 @@ private struct LinkDigestCommands: Commands {
       Button("从语音备忘录同步") { localImport.syncVoiceMemos() }
       Button("从备忘录同步") { localImport.syncAppleNotes() }
       Button("直播录制…") { liveRecording.isPanelPresented = true }
+      Button("网页登录采集…") { webLoginCapture.open() }
     }
     CommandGroup(after: .textEditing) {
       Button("搜索内容") { focusHistorySearch?.run() }

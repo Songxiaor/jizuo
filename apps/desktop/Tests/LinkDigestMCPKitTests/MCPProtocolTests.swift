@@ -141,5 +141,28 @@ final class MCPProtocolTests: XCTestCase {
     let searchProperties = try XCTUnwrap((try tool("jizuo_search")["inputSchema"] as? [String: Any])?["properties"] as? [String: Any])
     XCTAssertNotNil(searchProperties["tag"])
     XCTAssertNotNil(searchProperties["platform"])
+    XCTAssertNotNil(searchProperties["saved_after"])
+  }
+
+  func testWorkbenchAndBatchReadToolsAreListedWithCorrectPermissions() throws {
+    let tools = MCPTools.definitions
+    func readOnly(_ name: String) throws -> Bool? {
+      let tool = try XCTUnwrap(tools.first { $0["name"] as? String == name })
+      return (tool["annotations"] as? [String: Any])?["readOnlyHint"] as? Bool
+    }
+    XCTAssertEqual(try readOnly("jizuo_batch_read"), true)
+    XCTAssertEqual(try readOnly("jizuo_create_note"), false)
+    XCTAssertEqual(try readOnly("jizuo_pieces"), true)
+    XCTAssertEqual(try readOnly("jizuo_pieces_manage"), false)
+    XCTAssertEqual(try readOnly("jizuo_methods"), true)
+    XCTAssertEqual(try readOnly("jizuo_methods_manage"), false)
+    XCTAssertEqual(try readOnly("jizuo_topics"), true)
+
+    XCTAssertNoThrow(try MCPTools.validate(name: "jizuo_batch_read", arguments: ["task_ids": ["t1"], "layers": ["summary", "note"], "max_chars": 800]))
+    XCTAssertThrowsError(try MCPTools.validate(name: "jizuo_batch_read", arguments: ["task_ids": (0..<11).map { "t\($0)" }]))
+    XCTAssertNoThrow(try MCPTools.validate(name: "jizuo_create_note", arguments: ["title": "洞察", "body": "正文"]))
+    XCTAssertNoThrow(try MCPTools.validate(name: "jizuo_pieces_manage", arguments: ["action": "create", "spark": "一个新选题"]))
+    XCTAssertNoThrow(try MCPTools.validate(name: "jizuo_methods_manage", arguments: ["action": "add", "body": "先给一个反直觉的数据，再解释原因"]))
+    XCTAssertNoThrow(try MCPTools.validate(name: "jizuo_topics", arguments: ["verdict": "pending", "limit": 10]))
   }
 }

@@ -88,7 +88,7 @@ final class MCPCollectionToolTests: XCTestCase {
     XCTAssertEqual((byName["collection"] as? [String: Any])?["collection_id"] as? String, tutorial.id.rawValue)
     // 条目字段和原来一样。
     let first = try XCTUnwrap((byName["items"] as? [[String: Any]])?.first)
-    XCTAssertEqual(Set(first.keys), ["task_id", "title", "url", "source_host", "platform", "platform_name", "tags", "used", "ownership"])
+    XCTAssertEqual(Set(first.keys), ["task_id", "title", "url", "source_host", "platform", "platform_name", "tags", "used", "saved_at_ms", "ownership"])
 
     // 3. 按 id 分页：游标带着合集位置，一页一页接得上。
     let page1 = try await call("jizuo_search", ["collection": tutorial.id.rawValue, "limit": 2])

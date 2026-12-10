@@ -78,6 +78,7 @@ struct ManualLinkSheet: View {
   @Environment(\.appTheme) private var appTheme
   @ObservedObject var model: ManualLinkViewModel
   let modelCallDisclosure: AutomaticModelCallDisclosure
+  var onOpenWebLoginCapture: ((String?) -> Void)? = nil
   @FocusState private var focusURL: Bool
   @Environment(\.openSettings) private var openSettings
   // 输入框下的登录提醒跟着这几个平台的登录状态变。
@@ -162,6 +163,15 @@ struct ManualLinkSheet: View {
         } else if model.isSaving {
           Text("保存中").foregroundStyle(.secondary).accessibilityIdentifier("manual-link-saving-label")
         } else {
+          if let onOpenWebLoginCapture {
+            Button("窗口登录采集") {
+              let raw = ExplicitWebLinkInput.singleURL(from: model.input)?.absoluteString
+                ?? model.input.trimmingCharacters(in: .whitespacesAndNewlines)
+              onOpenWebLoginCapture(raw.isEmpty ? nil : raw)
+            }
+            .help("在汲作内置窗口打开并登录网页，适合需要手机号/扫码登录的私域课和直播")
+            .accessibilityIdentifier("manual-link-open-web-login")
+          }
           Button("添加") { model.submit() }
             .keyboardShortcut(.defaultAction).disabled(!model.canSubmit)
             .accessibilityIdentifier("manual-link-submit")
