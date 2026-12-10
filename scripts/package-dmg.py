@@ -265,16 +265,34 @@ def sign_release(
     run("/usr/bin/codesign", "--verify", "--deep", "--strict", str(app))
 
 
+# 发布包只带剥离后的二进制。SwiftPM release 产物里留着完整调试符号表，
+# 主程序一半体积是它（0.3.13 arm64 切片 76MB，剥离后 37MB）。
+# `-S -x` 只去调试符号和本地符号，保留全局符号；崩溃调用栈靠同次构建导出的
+# dSYM 还原（LC_UUID 不变）。剥离会让已有签名失效，所以必须发生在签名之前。
+def strip_symbols(binary: Path) -> None:
+    run("/usr/bin/strip", "-S", "-x", str(binary))
+
+
+def export_dsyms(binary_root: Path, names: tuple[str, ...], destination: Path) -> None:
+    """从未剥离的构建产物导出 dSYM；放在输出目录的子目录里，不进校验和、不上传。"""
+    if destination.exists():
+        shutil.rmtree(destination)
+    destination.mkdir(parents=True)
+    for name in names:
+        run("/usr/bin/dsymutil", str(binary_root / name), "-o", str(destination / f"{name}.dSYM"))
+
+
 def sign_native_host(
     source: Path,
     destination: Path,
     host_name: str,
     signing_identity: str | None = None,
 ) -> Path:
-    """签名临时副本，让 Host 包的校验和绑定签名后的 universal 二进制。"""
+    """剥离并签名临时副本，让 Host 包的校验和绑定签名后的 universal 二进制。"""
     destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     shutil.copy2(source, destination, follow_symlinks=False)
     os.chmod(destination, 0o755)
+    strip_symbols(destination)
     if signing_identity is None:
         run(
             "/usr/bin/codesign", "--force", "--sign", "-",
@@ -706,6 +724,13 @@ def main() -> int:
         print("→ 构建 universal 二进制（arm64 + x86_64）…")
         binary_root = build_universal(work)
 
+        print("→ 导出崩溃符号表（dSYM）…")
+        export_dsyms(
+            binary_root,
+            (app_config["executable"], "LinkDigestMCP", config["entrypoint"]),
+            output_dir / "dSYMs",
+        )
+
         print("→ 组装 native host…")
         # 目录名沿用 `-macos-arm64`,尽管二进制已是 universal:
         # 这个名字被浏览器的 Native Messaging manifest 以绝对路径写死,
@@ -724,6 +749,8 @@ def main() -> int:
             app_config,
             ROOT,
         )
+        for executable in (app_config["executable"], "LinkDigestMCP"):
+            strip_symbols(staged_app / "Contents/MacOS" / executable)
         release_unit.verify_app(staged_app, None, ROOT, app_config)
         print("→ 准备内置浏览器扩展…")
         staged_extension = work / "汲作浏览器扩展"

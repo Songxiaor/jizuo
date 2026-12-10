@@ -57,6 +57,18 @@ public struct SessionMediaRefreshService: Sendable {
     self.douyinRefresh = douyinRefresh
   }
 
+  /// 只看平台和链接：`refresh` 会不会走到某个平台分支，而不是直接判 `unsupportedPlatform`。
+  /// 「本机没有视频也能转写」要在点按钮、Agent 提交时就给出能不能做，不能等网络失败才知道。
+  /// 判据与 `refresh` 的分支顺序保持一致。
+  public static func canRefresh(platform: String?, sourceURL: String) -> Bool {
+    if YouTubeWatchLinkSupport.videoID(from: sourceURL) != nil { return false }
+    let normalized = (platform ?? "").lowercased()
+    if normalized == "x" || XTweetResolver.tweetID(from: sourceURL) != nil { return true }
+    if normalized == "douyin" || URL(string: sourceURL).map(DouyinURL.matches) == true { return true }
+    if normalized == "bilibili" || BilibiliPlaybackRefresher.videoID(from: sourceURL) != nil { return true }
+    return false
+  }
+
   /// `qualityOverride` 来自用户在某条视频上手动选的清晰度，优先于全局偏好，
   /// 且会让选流放弃「长片强制 progressive」的提速规则。
   public func refresh(

@@ -2184,15 +2184,22 @@ final class HistoryViewModel {
   }()
 
   func canTranscribeCurrentCapture(_ descriptor: MediaDescriptor, taskID: TaskID) -> Bool {
+    guard selectedTaskID == taskID,
+          detail?.task.id == taskID,
+          !transcriptionState.isActive
+    else { return false }
+    return canTranscribeRemoteDescriptor(descriptor)
+  }
+
+  /// 临时转写对这个播放地址本身能不能做：不看当前选中的是哪条、通道忙不忙。
+  /// 历史记录刷新地址后、Agent 转写不在打开的那条时，都只用这一半。
+  func canTranscribeRemoteDescriptor(_ descriptor: MediaDescriptor) -> Bool {
     guard history != nil,
           videoTranscriber != nil,
           transcriptionTempStore != nil,
           !isReadOnly,
-          selectedTaskID == taskID,
-          detail?.task.id == taskID,
           descriptor.kind == .directFile,
           descriptor.transcriptionCapability != .unavailable,
-          !transcriptionState.isActive,
           descriptor.durationSeconds.map({ $0 <= TranscriptionTempStore.maximumDurationSeconds }) ?? true,
           let rawURL = descriptor.ephemeralPlaybackURL,
           URL(string: rawURL)?.scheme?.lowercased() == "https"
@@ -2886,12 +2893,38 @@ final class HistoryViewModel {
     subtitleTask = nil
   }
 
+  enum MCPTranscriptionStart: Equatable {
+    /// 当前视频已有转写稿，没有重新转。
+    case alreadyTranscribed
+    /// 用本机视频文件转。
+    case localFile
+    /// 本机没有视频：从原链接换最新地址，临时下载转写，转完删掉，不进媒体库。
+    case refreshedLink
+  }
+
   /// Agent requests use an explicit record and never replace an active transcription.
-  func startMCPTranscription(taskID: TaskID) throws {
+  /// 已经转写过的直接返回，除非 `force`；本机没有视频时能刷新地址就临时转写，不要求先下载。
+  @discardableResult
+  func startMCPTranscription(
+    taskID: TaskID,
+    force: Bool = false,
+    refreshLink: VideoDescriptorFetch? = nil
+  ) throws -> MCPTranscriptionStart {
     guard !transcriptionState.isActive else { throw MCPFailure("busy", "已有转写任务正在执行") }
-    guard let history, let mediaStore else { throw MCPFailure("not_ready", "视频服务尚未就绪") }
+    guard let history else { throw MCPFailure("not_ready", "视频服务尚未就绪") }
     let value = try history.detail(taskID: taskID)
-    guard let media = value.media else { throw MCPFailure("media_required", "请先用jizuo_download_videos下载该作品视频，再转写") }
+    if !force, VideoTranscriptScope(value).hasCurrentTranscript { return .alreadyTranscribed }
+    if let refreshLink, canTranscribeViaRefreshedLink(value) {
+      automaticallyTranscribedTaskIDs.remove(value.task.id)
+      guard startRefreshedRemoteTranscription(detail: value, fetchDescriptor: refreshLink) else {
+        throw MCPFailure("busy", "已有转写任务正在执行")
+      }
+      return .refreshedLink
+    }
+    guard let media = value.media else {
+      throw MCPFailure("media_required", "这条没有本机视频，原链接所在平台也不能重新获取播放地址（目前支持 X、抖音、B 站）；请先用jizuo_download_videos下载，再转写")
+    }
+    guard let mediaStore else { throw MCPFailure("not_ready", "视频服务尚未就绪") }
     guard let lease = try? mediaStore.resolve(media) else {
       throw MCPFailure("media_file_missing", ExternalMediaReference.isExternal(media)
         ? "本机导入的原文件找不到了，请在汲作里打开这条，用「重新定位」找回原文件"
@@ -2904,6 +2937,7 @@ final class HistoryViewModel {
       mcpTranscriptionLease = nil
       throw MCPFailure("transcription_unavailable", "转写未启动，请在汲作检查模型和视频状态")
     }
+    return .localFile
   }
 
   func requestTranscription() {
@@ -2939,10 +2973,17 @@ final class HistoryViewModel {
   /// 转写通道同一时刻只有一条：通道忙（用户正在手动转写别的）就等它空出来。
   /// 等「下载听写模型」确认时一直等用户选，不替用户做决定。调用方取消（点「停止」）时，
   /// 只停自己这一条，不碰别人发起的转写。
-  func transcribeImportedMedia(taskID: TaskID, automatic: Bool = false) async -> ImportedMediaTranscriptionOutcome {
+  ///
+  /// 传了 `refreshLink` 时（Agent 批量转写），本机没有视频但原链接能刷新地址的条目走临时转写：
+  /// 视频转完即删，不进媒体库。自动转写队列不传，行为不变。
+  func transcribeImportedMedia(
+    taskID: TaskID,
+    automatic: Bool = false,
+    refreshLink: VideoDescriptorFetch? = nil
+  ) async -> ImportedMediaTranscriptionOutcome {
     // 自动队列转出来的稿子不接着调用付费的「自动校对」；换成手动转写再清掉这个记号。
     if automatic { automaticallyTranscribedTaskIDs.insert(taskID) } else { automaticallyTranscribedTaskIDs.remove(taskID) }
-    guard history != nil, let mediaStore, videoTranscriber != nil else {
+    guard history != nil, videoTranscriber != nil else {
       return .failed("本机转写现在用不了（需要 macOS 26 的本机听写）。")
     }
     guard !isReadOnly else { return .failed("历史记录当前为只读模式，不能保存转写结果。") }
@@ -2956,18 +2997,25 @@ final class HistoryViewModel {
     // 转好。按最新详情再判一次，避免把同一条视频转两遍。
     let detail = await loadStoredDetail(taskID: taskID) ?? initialDetail
     if VideoTranscriptScope(detail).hasCurrentTranscript { return .alreadyTranscribed }
-    guard let media = detail.media else { return .failed("这条没有可转写的音视频。") }
-    let lease: SecurityScopedURLLease
-    do {
-      lease = try mediaStore.resolve(media)
-    } catch let error as ExternalMediaReferenceError {
-      return .failed(error.userMessage)
-    } catch {
-      return .failed("找不到这条的音视频文件。")
-    }
-    guard beginLocalTranscription(detail: detail, fileURL: lease.url, autoDiarize: false) else {
-      if case let .failed(message) = transcriptionState { return .failed(message) }
-      return .failed("转写没能开始，请在条目里重试。")
+    var lease: SecurityScopedURLLease?
+    if let refreshLink, canTranscribeViaRefreshedLink(detail) {
+      guard startRefreshedRemoteTranscription(detail: detail, fetchDescriptor: refreshLink) else {
+        return .failed(Self.transcriptionInterruptedMessage)
+      }
+    } else {
+      guard let media = detail.media else { return .failed("这条没有可转写的音视频。") }
+      guard let mediaStore else { return .failed("本机转写现在用不了（需要 macOS 26 的本机听写）。") }
+      do {
+        lease = try mediaStore.resolve(media)
+      } catch let error as ExternalMediaReferenceError {
+        return .failed(error.userMessage)
+      } catch {
+        return .failed("找不到这条的音视频文件。")
+      }
+      guard let lease, beginLocalTranscription(detail: detail, fileURL: lease.url, autoDiarize: false) else {
+        if case let .failed(message) = transcriptionState { return .failed(message) }
+        return .failed("转写没能开始，请在条目里重试。")
+      }
     }
     // 转写全程读的是原文件，租约要活到这一条结束。
     defer { withExtendedLifetime(lease) {} }
@@ -3181,8 +3229,108 @@ final class HistoryViewModel {
 
   func requestRemoteTranscription(_ descriptor: MediaDescriptor, taskID: TaskID) {
     transcriptionUsesOnlineService = false
-    guard let history, let videoTranscriber, let tempStore = transcriptionTempStore,
-          let detail, detail.task.id == taskID, selectedTaskID == taskID else {
+    guard let detail, detail.task.id == taskID, selectedTaskID == taskID else {
+      transcriptionState = .failed("找不到可转写的当前视频。")
+      return
+    }
+    guard !transcriptionState.isActive else { return }
+    startRemoteTranscription(descriptor, detail: detail)
+  }
+
+  /// 视频不在本机时的转写函数签名：按原链接重新取一个播放地址。
+  typealias VideoDescriptorFetch = @MainActor (VideoSourceContext) async throws -> MediaDescriptor
+
+  /// 这条记录本机没有视频，但能从原链接重新取播放地址（X、抖音、B 站）。
+  /// 本机导入的音视频不算：原文件丢了要「重新定位」，不能去网上找。
+  func canTranscribeViaRefreshedLink(_ detail: HistoryDetailProjection) -> Bool {
+    guard !hasLocalMediaFile(detail.media) else { return false }
+    if let media = detail.media, ExternalMediaReference.isExternal(media) { return false }
+    guard Self.isVideoRecord(detail) else { return false }
+    let source = Self.videoSourceContext(for: detail)
+    return SessionMediaRefreshService.canRefresh(platform: source.platform, sourceURL: source.sourceURL)
+  }
+
+  /// 「刷新地址再转写」按钮能不能点：转写服务在、可写、通道空闲。地址本身的检查要等取回来才做。
+  var canStartRefreshedTranscription: Bool {
+    history != nil && videoTranscriber != nil && transcriptionTempStore != nil
+      && !isReadOnly && !transcriptionState.isActive
+  }
+
+  /// 这条原本是视频（不是纯文字推文、抖音图文）。本机有过视频记录的一定是；
+  /// 没有的按来源认：抖音除图文帖都是视频，B 站都是，X 看封面是不是视频截帧。
+  /// 判据与详情页「视频没下载下来」提示（`isUnsavedXVideo`、`isDouyinImagePostCapture`）一致。
+  nonisolated static func isVideoRecord(_ detail: HistoryDetailProjection) -> Bool {
+    if detail.media != nil { return true }
+    guard let caption = LayeredSourceDocument.captionSnapshot(in: detail.snapshots) else { return false }
+    switch caption.platform {
+    case "douyin":
+      return caption.bodyText.range(
+        of: #"!\[[^\]]*\]\(https?://[^)]*douyinpic\.com/"#, options: .regularExpression
+      ) == nil
+    case "bilibili":
+      return true
+    case "x":
+      return MarkdownNoteFrontmatter.parse(caption.bodyText).coverImage?.contains("video_thumb") == true
+    default:
+      return false
+    }
+  }
+
+  /// 历史记录本机没有视频时点「转写」：先从原链接换一个最新播放地址，再走临时转写。
+  /// 视频只落在这次转写的临时目录里，转完即删，不进媒体库，也不新增视频记录。
+  func requestRefreshedRemoteTranscription(taskID: TaskID, fetchDescriptor: @escaping VideoDescriptorFetch) {
+    guard let detail, detail.task.id == taskID, selectedTaskID == taskID else {
+      transcriptionState = .failed("找不到可转写的当前视频。")
+      return
+    }
+    startRefreshedRemoteTranscription(detail: detail, fetchDescriptor: fetchDescriptor)
+  }
+
+  /// 不看当前选中哪条：Agent 转写的是它指定的记录。通道忙时返回 false，不打断别人的转写。
+  @discardableResult
+  private func startRefreshedRemoteTranscription(
+    detail: HistoryDetailProjection,
+    fetchDescriptor: @escaping VideoDescriptorFetch
+  ) -> Bool {
+    guard !transcriptionState.isActive else { return false }
+    transcriptionTask?.cancel()
+    let requestID = UUID()
+    transcriptionRequestID = requestID
+    transcriptionTaskID = detail.task.id
+    setTranscriptionText("")
+    transcriptionUsesOnlineService = false
+    transcriptionState = .preparingMedia
+    transcriptionTask = Task { [weak self] in
+      let descriptor: MediaDescriptor
+      do {
+        descriptor = try await fetchDescriptor(Self.videoSourceContext(for: detail))
+      } catch {
+        guard let self, self.transcriptionRequestID == requestID else { return }
+        if error is CancellationError || (error as? SessionMediaRefreshError) == .cancelled || Task.isCancelled {
+          self.transcriptionState = .cancelled
+        } else {
+          self.transcriptionState = .failed(
+            (error as? SessionMediaRefreshError)?.userMessage ?? SessionMediaRefreshError.networkOrParse.userMessage
+          )
+        }
+        return
+      }
+      guard let self, self.transcriptionRequestID == requestID else { return }
+      guard !Task.isCancelled else {
+        self.transcriptionState = .cancelled
+        return
+      }
+      self.startRemoteTranscription(descriptor, detail: detail)
+    }
+    return true
+  }
+
+  /// 临时转写的主体：下到本次转写的临时目录 → 抽音轨 → 本机听写 → 存稿 → 删临时文件。
+  /// 调用方负责确认「这条是谁要转的」；这里只按传入的详情做，不看界面选中了哪条。
+  private func startRemoteTranscription(_ descriptor: MediaDescriptor, detail: HistoryDetailProjection) {
+    let taskID = detail.task.id
+    transcriptionUsesOnlineService = false
+    guard let history, let videoTranscriber, let tempStore = transcriptionTempStore else {
       transcriptionState = .failed("找不到可转写的当前视频。")
       return
     }
@@ -3190,7 +3338,7 @@ final class HistoryViewModel {
       transcriptionState = .failed("历史记录当前为只读模式，不能保存转写结果。请恢复可写存储后重试。")
       return
     }
-    guard canTranscribeCurrentCapture(descriptor, taskID: taskID) else {
+    guard canTranscribeRemoteDescriptor(descriptor) else {
       if descriptor.kind == .hls {
         transcriptionState = .failed("这种在线视频流暂时不能转写，可以先把视频保存到本机再转写。")
       } else if descriptor.durationSeconds.map({ $0 > TranscriptionTempStore.maximumDurationSeconds }) == true {

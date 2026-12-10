@@ -171,6 +171,33 @@ final class MCPController: ObservableObject {
     HistoryPlatformDisplay.isWellKnown(host: host) ? HistoryPlatformRegistry.canonicalHost(for: host) : HistoryPlatformDisplay.miscHost
   }
 
+  /// 同一版正文（最新快照）已有成功结果的那次生成。Agent 重复调用总结、翻译时直接返回它，
+  /// 不再花一次模型费用。正文变了（重抓、补了转写稿）就是新快照，照常生成。
+  static func completedRun(
+    _ d: HistoryDetailProjection,
+    kind: RunKind,
+    targetLanguage: String? = nil
+  ) -> HistoryDetailProjection.RunDetail? {
+    guard let latest = d.snapshots.last?.id else { return nil }
+    return d.runs.last {
+      $0.run.kind == kind && $0.run.status == .completed && $0.artifact != nil
+        && $0.run.snapshotID == latest
+        && (targetLanguage == nil || $0.run.targetLanguage == targetLanguage)
+    }
+  }
+
+  static func alreadyDone(_ id: TaskID, _ done: HistoryDetailProjection.RunDetail, message: String) -> [String: Any] {
+    ["task_id": id.rawValue, "status": "already_done", "run_id": done.run.id.rawValue,
+     "finished_at_ms": done.run.finishedAtMilliseconds as Any? ?? NSNull(),
+     "message": message, "next": "jizuo_read"]
+  }
+
+  /// 本机没有视频时，转写用它从原链接换最新播放地址；视频服务还没接上就是 nil。
+  private func refreshLink(for id: TaskID) -> HistoryViewModel.VideoDescriptorFetch? {
+    guard let fetch = fetchVideoDescriptor else { return nil }
+    return { context in try await fetch(id, context) }
+  }
+
   static func transcriptionStatus(_ state: TranscriptionUIState, persisted: TranscriptionStatus?) -> [String: Any] {
     var phase: String, message = "", terminal = false, attention = false
     switch state {
@@ -452,27 +479,40 @@ final class MCPController: ObservableObject {
     case "jizuo_transcribe":
       guard transcriptionBatch?.isActive != true else { throw MCPFailure("busy", "正在批量转写，请等这批结束或停止后再转。") }
       let id = try taskID()
-      try historyModel.startMCPTranscription(taskID: id)
-      return ["task_id": id.rawValue, "status": "submitted", "next": "jizuo_processing_status"]
+      let refresh = refreshLink(for: id)
+      switch try historyModel.startMCPTranscription(taskID: id, force: a["force"] as? Bool ?? false, refreshLink: refresh) {
+      case .alreadyTranscribed:
+        return ["task_id": id.rawValue, "status": "already_transcribed",
+                "message": "这条视频已经有转写稿，没有重新转。要重转请带 force=true（仅在用户明确要求重新转写时）。用 jizuo_read 读取。"]
+      case .localFile:
+        return ["task_id": id.rawValue, "status": "submitted", "source": "local_file", "next": "jizuo_processing_status"]
+      case .refreshedLink:
+        return ["task_id": id.rawValue, "status": "submitted", "source": "refreshed_link",
+                "message": "本机没有视频：从原链接取最新地址临时转写，转完即删，不保存视频。", "next": "jizuo_processing_status"]
+      }
     case "jizuo_transcribe_batch":
       guard transcriptionBatch?.isActive != true else { throw MCPFailure("busy", "已有一批转写在进行，请查询或停止后再提交。") }
       var seen = Set<String>()
       let items = (a["task_ids"] as! [String]).filter { seen.insert($0).inserted }.map { raw -> MCPTranscriptionBatch.Item in
         guard let id = TaskID(raw), let d = try? history.detail(taskID: id) else { return .init(rawID: raw, taskID: nil, status: .skipped, message: "记录不存在") }
-        guard historyModel.hasLocalMediaFile(d.media) else {
-          return .init(rawID: raw, taskID: id, status: .skipped, message: d.media == nil ? "没有本机音视频，请先用jizuo_download_videos下载"
-            : d.media.map { ExternalMediaReference.isExternal($0) } == true ? "本机导入的原文件找不到了，请在汲作里用「重新定位」找回"
-            : "本机视频文件不在了（被清理或外置盘没接上），请先用jizuo_download_videos重新下载")
-        }
         if VideoTranscriptScope(d).hasCurrentTranscript {
           return .init(rawID: raw, taskID: id, status: .skipped, message: "已经转写过")
+        }
+        // 本机没有视频、但原链接能取最新地址的（X、抖音、B 站），临时转写，不要求先下载。
+        if fetchVideoDescriptor != nil, historyModel.canTranscribeViaRefreshedLink(d) {
+          return .init(rawID: raw, taskID: id, status: .queued, message: "")
+        }
+        guard historyModel.hasLocalMediaFile(d.media) else {
+          return .init(rawID: raw, taskID: id, status: .skipped, message: d.media == nil ? "没有本机音视频，原链接平台也不能临时转写，请先用jizuo_download_videos下载"
+            : d.media.map { ExternalMediaReference.isExternal($0) } == true ? "本机导入的原文件找不到了，请在汲作里用「重新定位」找回"
+            : "本机视频文件不在了（被清理或外置盘没接上），请先用jizuo_download_videos重新下载")
         }
         return .init(rawID: raw, taskID: id, status: .queued, message: "")
       }
       let b = MCPTranscriptionBatch(items: items)
       transcriptionBatch = b
-      b.start { [weak historyModel] id in
-        await historyModel?.transcribeImportedMedia(taskID: id) ?? .failed("资料库已关闭")
+      b.start { [weak self, weak historyModel] id in
+        await historyModel?.transcribeImportedMedia(taskID: id, refreshLink: self?.refreshLink(for: id)) ?? .failed("资料库已关闭")
       } finished: { [weak historyModel] in historyModel?.reload() }
       return b.result(historyModel)
     case "jizuo_download_videos":
@@ -502,6 +542,9 @@ final class MCPController: ObservableObject {
     case "jizuo_summarize":
       guard let appModel, let preferences, !appModel.runState.isActive, !summaryStarting else { throw MCPFailure("busy", "模型正在处理其他任务") }
       let id = try taskID(), d = try detail(id)
+      if a["force"] as? Bool != true, let done = Self.completedRun(d, kind: .summarize) {
+        return Self.alreadyDone(id, done, message: "这一版正文已经总结过，没有再调用模型。要重新生成请带 force=true（仅在用户明确要求重新总结时）。")
+      }
       summaryStarting = true
       defer { summaryStarting = false }
       let engaged = await appModel.summarize(historyDetail: d, preferences: preferences.runPreferences, modelOverride: preferences.activeSummaryModelName)
@@ -676,6 +719,10 @@ final class MCPController: ObservableObject {
     case "jizuo_translate":
       guard let appModel, let preferences, !appModel.runState.isActive, !summaryStarting else { throw MCPFailure("busy", "模型正在处理其他任务") }
       let id = try taskID(), d = try detail(id)
+      if a["force"] as? Bool != true,
+         let done = Self.completedRun(d, kind: .translate, targetLanguage: preferences.runPreferences.outputLanguage) {
+        return Self.alreadyDone(id, done, message: "这一版正文已经译成当前输出语言，没有再调用模型。要重新翻译请带 force=true（仅在用户明确要求重新翻译时）。")
+      }
       summaryStarting = true
       defer { summaryStarting = false }
       let engaged = await appModel.translate(historyDetail: d, preferences: preferences.runPreferences, modelOverride: preferences.effectiveTranslationModelName)

@@ -104,6 +104,20 @@ def atomic_replace(staged: Path, destination: Path) -> None:
 APP_SIGN_IDENTITY = os.environ.get("LINKDIGEST_CODESIGN_IDENTITY", "").strip() or "-"
 
 
+def strip_symbols(binary: Path) -> None:
+    # 与 package-dmg.py 同一做法：去调试符号和本地符号，保留全局符号；必须在签名前。
+    run("/usr/bin/strip", "-S", "-x", str(binary))
+
+
+def export_dsyms(binary_root: Path, names: tuple[str, ...], destination: Path) -> None:
+    # 本机崩溃报告靠它还原调用栈；每次部署覆盖，留在 .build 下不进仓库。
+    if destination.exists():
+        shutil.rmtree(destination)
+    destination.mkdir(parents=True)
+    for name in names:
+        run("/usr/bin/dsymutil", str(binary_root / name), "-o", str(destination / f"{name}.dSYM"))
+
+
 def sign_ad_hoc(path: Path, identifier: str, *, bundle: bool, identity: str = "-") -> None:
     # The local product is a development artifact. This is not Developer ID
     # signing and never performs notarization or public release work.
@@ -196,6 +210,11 @@ def main() -> int:
         work = Path(temporary)
         config = json.loads((ROOT / "config/native-host.json").read_text(encoding="utf-8"))
         app_config = release_unit.load_app_config(ROOT)
+        export_dsyms(
+            binary_root,
+            (app_config["executable"], "LinkDigestMCP", config["entrypoint"]),
+            ROOT / "apps/desktop/.build/dSYMs",
+        )
         # 目录名沿用 `-macos-arm64`，尽管二进制已经是 universal。
         #
         # 这个名字被浏览器的 Native Messaging manifest 以绝对路径写死，改名会让
@@ -205,6 +224,7 @@ def main() -> int:
         signed_host = work / "signed-host" / config["entrypoint"]
         signed_host.parent.mkdir(mode=0o700)
         shutil.copy2(binary_root / config["entrypoint"], signed_host)
+        strip_symbols(signed_host)
         # Resources/NativeHost is not nested-code territory to codesign. Sign
         # before packaging so SHA256SUMS seals the signed bytes.
         sign_ad_hoc(signed_host, config["hostName"], bundle=False)
@@ -231,6 +251,8 @@ def main() -> int:
         # The existing structural verifier intentionally validates an unsigned
         # assembly (the public release pipeline signs in a later sealed step).
         # Verify that exact layout first, then ad-hoc sign the local copy.
+        for executable in (app_config["executable"], "LinkDigestMCP"):
+            strip_symbols(staged_app / "Contents/MacOS" / executable)
         release_unit.verify_app(staged_app, None, ROOT, app_config)
         sign_ad_hoc(staged_app / "Contents/MacOS/LinkDigestMCP", "com.syc.linkdigest.mcp", bundle=False, identity=APP_SIGN_IDENTITY)
         sign_ad_hoc(staged_app, app_config["bundleIdentifier"], bundle=True, identity=APP_SIGN_IDENTITY)

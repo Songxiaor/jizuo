@@ -64,6 +64,14 @@ def check_signed_host_package(module) -> None:
 
         def fake_run(*command: str, cwd: Path | None = None) -> None:
             del cwd
+            if command[0] == "/usr/bin/strip":
+                check(
+                    command == ("/usr/bin/strip", "-S", "-x", str(signed_host)),
+                    "Host stripping must target the copied Host with debug/local-symbol flags only",
+                )
+                check(signed_host.read_bytes() == original_source, "stripping must operate on a fresh copy before signing")
+                events.append("strip")
+                return
             if command[1] == "--force":
                 check(
                     command == (
@@ -107,7 +115,7 @@ def check_signed_host_package(module) -> None:
 
         check(result == host_package, "create_host_package must return the sealed package root")
         check(source_host.read_bytes() == original_source, "native Host build product must not be modified by signing")
-        check(events == ["sign", "codesign-verify", "create-package", "verify-package"], "Host must sign and strictly verify before package sealing")
+        check(events == ["strip", "sign", "codesign-verify", "create-package", "verify-package"], "Host must strip, then sign and strictly verify before package sealing")
 
 
 def check_thinned_app_and_final_seal(module) -> None:

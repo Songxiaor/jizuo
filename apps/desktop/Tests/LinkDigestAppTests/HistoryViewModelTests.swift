@@ -3,6 +3,7 @@ import GRDB
 import XCTest
 @testable import LinkDigestAdapters
 @testable import LinkDigestApp
+import LinkDigestMCPKit
 import LinkDigestCore
 @testable import LinkDigestPersistence
 
@@ -4143,7 +4144,10 @@ private struct RemoteTranscriptionFixture {
 @MainActor
 private func makeRemoteTranscriptionFixture(
   transcriber: any LocalVideoTranscribing,
-  availableDiskBytes: (@Sendable (URL) throws -> Int64)? = nil
+  availableDiskBytes: (@Sendable (URL) throws -> Int64)? = nil,
+  platform: String = "generic",
+  url: String = "https://example.test/video",
+  text: String = "页面正文"
 ) throws -> RemoteTranscriptionFixture {
   let root = URL(
     fileURLWithPath: "/private/tmp/linkdigest-remote-transcription-ui-\(UUID().uuidString)",
@@ -4153,11 +4157,11 @@ private func makeRemoteTranscriptionFixture(
   let document = CapturedDocument(
     createdAt: "2026-07-20T00:00:00Z",
     origin: .manualLink,
-    url: "https://example.test/video",
+    url: url,
     title: "远程视频",
-    platform: "generic",
+    platform: platform,
     method: "fixture",
-    text: "页面正文",
+    text: text,
     completeness: "complete",
     capturedAt: "2026-07-20T00:00:00Z",
     sourceLabel: "fixture"
@@ -4181,9 +4185,9 @@ private func makeRemoteTranscriptionFixture(
   )
   let descriptor = MediaDescriptor(
     kind: .directFile,
-    pageURL: "https://example.test/video",
-    canonicalURL: "https://example.test/video",
-    platform: "generic",
+    pageURL: url,
+    canonicalURL: url,
+    platform: platform,
     ephemeralPlaybackURL: "https://media.example.test/video.mp4?signature=never-persist",
     mimeType: "video/mp4",
     durationSeconds: nil,
@@ -4701,5 +4705,204 @@ private final class FakeMaterialCardExtractor: MaterialCardExtracting, @unchecke
       card: MaterialCard(speaker: "a", viewpoints: ["观点"], hook: "钩子", quotes: [], isLiveSpeaker: false, liveSpeakerReason: "r"),
       promptTokens: 10, completionTokens: 5, totalTokens: 15
     )
+  }
+}
+
+/// 以前存的视频本机没有文件时，从原链接换最新地址临时转写：视频不进媒体库、临时文件转完即删；
+/// Agent 重复调用转写、总结、翻译时直接返回已有结果，不重复干活、不重复花钱。
+@MainActor
+final class RefreshedLinkTranscriptionTests: XCTestCase {
+  private static let douyinURL = "https://www.douyin.com/video/7657542302344154395"
+
+  private func waitUntil(timeout: Duration = .seconds(2), file: StaticString = #filePath, line: UInt = #line, _ condition: @escaping @MainActor () -> Bool) async {
+    let clock = ContinuousClock(), deadline = clock.now + timeout
+    while !condition() && clock.now < deadline { try? await Task.sleep(for: .milliseconds(5)) }
+    XCTAssertTrue(condition(), file: file, line: line)
+  }
+
+  private func douyinFixture(_ scripts: [TranscriptionScript]) throws -> (RemoteTranscriptionFixture, ScriptedVideoTranscriber) {
+    let transcriber = ScriptedVideoTranscriber(modelState: .ready, scripts: scripts)
+    let fixture = try makeRemoteTranscriptionFixture(
+      transcriber: transcriber, platform: "douyin", url: Self.douyinURL, text: "抖音配文"
+    )
+    return (fixture, transcriber)
+  }
+
+  /// 计数的取地址函数：Agent 和界面传进来的都是这个形状。
+  private final class FetchCounter {
+    var calls = 0
+  }
+
+  private func fetch(
+    _ descriptor: MediaDescriptor,
+    counter: FetchCounter
+  ) -> HistoryViewModel.VideoDescriptorFetch {
+    { _ in
+      counter.calls += 1
+      return descriptor
+    }
+  }
+
+  func testCanRefreshCoversXDouyinBilibiliOnly() {
+    XCTAssertTrue(SessionMediaRefreshService.canRefresh(platform: "x", sourceURL: "https://x.com/a/status/1"))
+    XCTAssertTrue(SessionMediaRefreshService.canRefresh(platform: "douyin", sourceURL: Self.douyinURL))
+    XCTAssertTrue(SessionMediaRefreshService.canRefresh(platform: nil, sourceURL: "https://www.bilibili.com/video/BV1xx411c7mD"))
+    XCTAssertFalse(SessionMediaRefreshService.canRefresh(platform: "xiaohongshu", sourceURL: "https://www.xiaohongshu.com/explore/6aeb03d10000000003003530"))
+    XCTAssertFalse(SessionMediaRefreshService.canRefresh(platform: nil, sourceURL: "https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
+    XCTAssertFalse(SessionMediaRefreshService.canRefresh(platform: "generic", sourceURL: "https://example.test/video"))
+  }
+
+  func testHistoryVideoWithoutLocalFileTranscribesViaRefreshedLinkAndKeepsNoVideo() async throws {
+    let (fixture, transcriber) = try douyinFixture([.events([.transcribing, .final("刷新地址后的转写")])])
+    defer { fixture.close() }
+    await waitUntil { fixture.model.detailState == .loaded }
+    let detail = try XCTUnwrap(fixture.model.detail)
+    XCTAssertTrue(fixture.model.canTranscribeViaRefreshedLink(detail))
+    XCTAssertTrue(fixture.model.canStartRefreshedTranscription)
+
+    let counter = FetchCounter()
+    fixture.model.requestRefreshedRemoteTranscription(
+      taskID: fixture.taskID, fetchDescriptor: fetch(fixture.descriptor, counter: counter)
+    )
+    await waitUntil { fixture.model.transcriptionState == .completed }
+
+    XCTAssertEqual(counter.calls, 1, "先换一次最新地址")
+    XCTAssertEqual(fixture.fetcher.callCount, 1, "再临时下载一次")
+    XCTAssertEqual(transcriber.transcribeCallCount, 1)
+    XCTAssertEqual(try fixture.repository.detail(taskID: fixture.taskID).snapshots.last?.bodyText, "刷新地址后的转写")
+    XCTAssertNil(try fixture.repository.mediaAsset(taskID: fixture.taskID), "视频不进媒体库")
+    XCTAssertEqual(fixture.tempEntryCount, 0, "临时文件转完即删")
+  }
+
+  func testRefreshFailureExplainsReasonAndDownloadsNothing() async throws {
+    let (fixture, transcriber) = try douyinFixture([.events([.final("不应执行")])])
+    defer { fixture.close() }
+    await waitUntil { fixture.model.detailState == .loaded }
+
+    fixture.model.requestRefreshedRemoteTranscription(taskID: fixture.taskID) { _ in
+      throw SessionMediaRefreshError.noPlayableMedia
+    }
+    await waitUntil { if case .failed = fixture.model.transcriptionState { true } else { false } }
+
+    XCTAssertEqual(fixture.model.transcriptionState, .failed(SessionMediaRefreshError.noPlayableMedia.userMessage))
+    XCTAssertEqual(fixture.fetcher.callCount, 0)
+    XCTAssertEqual(transcriber.transcribeCallCount, 0)
+    XCTAssertEqual(fixture.tempEntryCount, 0)
+    XCTAssertTrue(fixture.model.canStartRefreshedTranscription, "失败后可以重试")
+  }
+
+  func testNonVideoRecordsDoNotOfferRefreshedTranscription() async throws {
+    let generic = try makeRemoteTranscriptionFixture(transcriber: ScriptedVideoTranscriber(modelState: .ready, scripts: []))
+    defer { generic.close() }
+    await waitUntil { generic.model.detailState == .loaded }
+    XCTAssertFalse(generic.model.canTranscribeViaRefreshedLink(try XCTUnwrap(generic.model.detail)), "平台不支持刷新地址")
+
+    let textTweet = try makeRemoteTranscriptionFixture(
+      transcriber: ScriptedVideoTranscriber(modelState: .ready, scripts: []),
+      platform: "x", url: "https://x.com/someone/status/2092899115814228038", text: "只有文字的推文"
+    )
+    defer { textTweet.close() }
+    await waitUntil { textTweet.model.detailState == .loaded }
+    XCTAssertFalse(textTweet.model.canTranscribeViaRefreshedLink(try XCTUnwrap(textTweet.model.detail)), "纯文字推文不是视频")
+
+    let imagePost = try makeRemoteTranscriptionFixture(
+      transcriber: ScriptedVideoTranscriber(modelState: .ready, scripts: []),
+      platform: "douyin", url: "https://www.douyin.com/note/7623619149508086373",
+      text: "图文\n\n![](https://p3.douyinpic.com/a.jpeg)"
+    )
+    defer { imagePost.close() }
+    await waitUntil { imagePost.model.detailState == .loaded }
+    XCTAssertFalse(imagePost.model.canTranscribeViaRefreshedLink(try XCTUnwrap(imagePost.model.detail)), "抖音图文帖不是视频")
+  }
+
+  func testAgentTranscribeUsesRefreshedLinkThenSkipsUnlessForced() async throws {
+    let (fixture, transcriber) = try douyinFixture([
+      .events([.final("第一次转写")]),
+      .events([.final("强制重转")]),
+    ])
+    defer { fixture.close() }
+    await waitUntil { fixture.model.detailState == .loaded }
+    let counter = FetchCounter()
+    let refresh = fetch(fixture.descriptor, counter: counter)
+
+    XCTAssertEqual(try fixture.model.startMCPTranscription(taskID: fixture.taskID, refreshLink: refresh), .refreshedLink)
+    await waitUntil { fixture.model.transcriptionState == .completed }
+    XCTAssertNil(try fixture.repository.mediaAsset(taskID: fixture.taskID))
+    XCTAssertEqual(fixture.tempEntryCount, 0)
+
+    XCTAssertEqual(try fixture.model.startMCPTranscription(taskID: fixture.taskID, refreshLink: refresh), .alreadyTranscribed)
+    XCTAssertEqual(counter.calls, 1, "已有转写稿时不再取地址")
+    XCTAssertEqual(transcriber.transcribeCallCount, 1)
+
+    XCTAssertEqual(try fixture.model.startMCPTranscription(taskID: fixture.taskID, force: true, refreshLink: refresh), .refreshedLink)
+    await waitUntil { fixture.model.transcriptionState == .completed && transcriber.transcribeCallCount == 2 }
+    XCTAssertEqual(counter.calls, 2)
+  }
+
+  func testAgentTranscribeWithoutRefreshSupportStillAsksForDownload() async throws {
+    let fixture = try makeRemoteTranscriptionFixture(transcriber: ScriptedVideoTranscriber(modelState: .ready, scripts: []))
+    defer { fixture.close() }
+    await waitUntil { fixture.model.detailState == .loaded }
+    XCTAssertThrowsError(try fixture.model.startMCPTranscription(taskID: fixture.taskID, refreshLink: { _ in fixture.descriptor })) {
+      XCTAssertEqual(($0 as? MCPFailure)?.code, "media_required")
+    }
+    XCTAssertEqual(fixture.fetcher.callCount, 0)
+  }
+
+  func testAgentBatchTranscriptionUsesRefreshedLinkAndSkipsSecondTime() async throws {
+    let (fixture, _) = try douyinFixture([.events([.final("批量里的临时转写")])])
+    defer { fixture.close() }
+    await waitUntil { fixture.model.detailState == .loaded }
+    let counter = FetchCounter()
+    let refresh = fetch(fixture.descriptor, counter: counter)
+
+    let first = await fixture.model.transcribeImportedMedia(taskID: fixture.taskID, refreshLink: refresh)
+    XCTAssertEqual(first, .completed)
+    XCTAssertNil(try fixture.repository.mediaAsset(taskID: fixture.taskID))
+    XCTAssertEqual(fixture.tempEntryCount, 0)
+
+    let second = await fixture.model.transcribeImportedMedia(taskID: fixture.taskID, refreshLink: refresh)
+    XCTAssertEqual(second, .alreadyTranscribed)
+    XCTAssertEqual(counter.calls, 1)
+  }
+
+  func testCompletedRunLookupMatchesLatestSnapshotAndLanguage() throws {
+    let root = URL(fileURLWithPath: "/private/tmp/linkdigest-mcp-idempotent-\(UUID().uuidString)", isDirectory: true)
+    let repository = try GRDBHistoryRepository.open(at: .init(applicationSupportRoot: root))
+    defer { try? repository.database.close(); try? FileManager.default.removeItem(at: root) }
+    func capture(_ text: String, at ms: Int64) throws -> AcceptCaptureResult {
+      try repository.acceptCapture(.init(document: CapturedDocument(
+        createdAt: "2026-07-20T00:00:00Z", origin: .manualLink, url: "https://example.test/article",
+        title: "文章", platform: "generic", method: "fixture", text: text, completeness: "complete",
+        capturedAt: "2026-07-20T00:00:00Z", sourceLabel: "fixture"
+      ), receivedAtMilliseconds: ms))
+    }
+    func finishedRun(_ accepted: AcceptCaptureResult, kind: RunKind, language: String?, key: String) throws {
+      let created = try repository.createRun(.init(
+        taskID: accepted.taskID, snapshotID: accepted.snapshotID, idempotencyKey: key, rerunOfRunID: nil,
+        kind: kind, targetLanguage: language, createdAtMilliseconds: 10
+      ))
+      try repository.markRunRunning(.init(runID: created.runID, startedAtMilliseconds: 11, provider: .init(
+        profileID: "p", providerKind: "openai-compatible", baseURL: "https://provider.invalid/v1",
+        apiMode: "chat_completions", model: "m"
+      )))
+      try repository.finishRun(.init(
+        runID: created.runID, status: .completed, finishedAtMilliseconds: 12,
+        artifact: .init(contentFormat: .markdown, completeness: .complete, bodyText: "结果"), usageCost: .unknown
+      ))
+    }
+
+    let first = try capture("第一版正文", at: 1)
+    try finishedRun(first, kind: .summarize, language: nil, key: "s1")
+    try finishedRun(first, kind: .translate, language: "简体中文", key: "t1")
+    var detail = try repository.detail(taskID: first.taskID)
+    XCTAssertNotNil(MCPController.completedRun(detail, kind: .summarize))
+    XCTAssertNotNil(MCPController.completedRun(detail, kind: .translate, targetLanguage: "简体中文"))
+    XCTAssertNil(MCPController.completedRun(detail, kind: .translate, targetLanguage: "English"), "换了输出语言要重新翻译")
+
+    let second = try capture("第二版正文，内容变了", at: 2)
+    XCTAssertEqual(second.taskID, first.taskID)
+    detail = try repository.detail(taskID: first.taskID)
+    XCTAssertNil(MCPController.completedRun(detail, kind: .summarize), "正文变了要重新总结")
   }
 }

@@ -43,14 +43,14 @@ public enum MCPTools {
       tool("jizuo_save_works", "保存发现任务中指定作品，去重并关联博主。先查询候选，再明确提供work_ids；排队不等于完成。返回的urls和items里的url都可直接传给capture_status。", ["job_id": string, "work_ids": strings, "download_video": flag], ["job_id", "work_ids"], read: false),
       tool("jizuo_continue_discovery", "用户完成登录/验证后继续发现作品。", ["job_id": string], ["job_id"], read: false),
       tool("jizuo_stop_discovery", "停止发现任务，不删除已保存内容。", ["job_id": string], ["job_id"], read: false),
-      tool("jizuo_transcribe", "转写已下载到本机的视频，复用汲作本地识别服务。缺模型时需要用户在App确认下载；不会自动改用付费服务。先download_video保存内容。", ["task_id": string], ["task_id"], read: false),
-      tool("jizuo_transcribe_batch", "一次排队转写1至20条已下载到本机的音视频，按顺序一条一条转，和jizuo_transcribe同一条免费本机识别（Apple听写），不会改用在线或付费服务。没有本机音视频或已转写过的跳过并注明。同一时刻只能有一批；队列只在当前App运行期间有效，汲作退出即丢失。返回batch_id，用jizuo_transcribe_batch_status查进度。", ["task_ids": strings], ["task_ids"], read: false),
+      tool("jizuo_transcribe", "用汲作本机识别（Apple听写，免费）转写一条视频。本机有视频文件就用它；没有时，X、抖音、B站的视频会从原链接取最新地址临时转写，转完即删、不保存视频（source=refreshed_link），不需要先download_videos；其他平台仍须先下载。已有转写稿时直接返回status=already_transcribed，不重转；只有用户明确要求重新转写时才带force=true。缺模型时需要用户在App确认下载；不会自动改用付费服务。", ["task_id": string, "force": flag], ["task_id"], read: false),
+      tool("jizuo_transcribe_batch", "一次排队转写1至20条音视频，按顺序一条一条转，和jizuo_transcribe同一条免费本机识别（Apple听写），不会改用在线或付费服务。本机没有视频的X、抖音、B站条目从原链接临时转写，转完即删、不保存视频；已转写过的、以及本机没有视频且平台不支持临时转写的跳过并注明。同一时刻只能有一批；队列只在当前App运行期间有效，汲作退出即丢失。返回batch_id，用jizuo_transcribe_batch_status查进度。", ["task_ids": strings], ["task_ids"], read: false),
       tool("jizuo_download_videos", "给已保存的1至20条记录补下视频到本机：本机视频文件真在的跳过（already_local）；没下过、或文件已被「转写后清理」删掉的，从原链接重新下载并挂回原记录，一条一条下。下到的视频还没转写稿时按汲作「自动转写」开关排本机转写（免费），不会触发总结等付费步骤；同一个视频重下回来沿用原转写稿。返回batch_id，用jizuo_download_videos_status查进度。", ["task_ids": strings], ["task_ids"], read: false),
       tool("jizuo_download_videos_status", "查询补下视频：每条status（queued/running/downloaded/already_local/failed）、失败原因message、transcription（already_transcribed沿用原稿/auto_queued已排自动转写/not_queued_auto_off自动转写关着需另调jizuo_transcribe_batch/none）。is_terminal表示整批结束。", ["batch_id": string], ["batch_id"]),
       tool("jizuo_transcribe_batch_status", "查询批量转写：每条的status（queued/running/completed/failed/skipped/cancelled）和原因，is_terminal表示整批结束。running那条若needs_user_action为true，需用户在汲作确认（如下载听写模型）。", ["batch_id": string], ["batch_id"]),
       tool("jizuo_stop_transcribe_batch", "停止批量转写：停掉正在转的那条，后面排着的不再转；已转好的保留。", ["batch_id": string], ["batch_id"], read: false),
       tool("jizuo_processing_status", "查询指定记录的结构化转写阶段、是否结束、是否需要用户操作及生成任务结果。", ["task_id": string], ["task_id"]),
-      tool("jizuo_summarize", "使用用户在汲作中配置的模型生成总结，可能产生模型费用；仅在用户明确要求总结时调用。需数据发送授权时在App确认。", ["task_id": string], ["task_id"], read: false),
+      tool("jizuo_summarize", "使用用户在汲作中配置的模型生成总结，可能产生模型费用；仅在用户明确要求总结时调用。这一版正文已经总结过时直接返回status=already_done和run_id，不再调用模型；只有用户明确要求重新总结时才带force=true。需数据发送授权时在App确认。", ["task_id": string, "force": flag], ["task_id"], read: false),
       tool("jizuo_add_tags", "给记录添加标签，不移除已有标签。素材类型请用预置名：灵感、观点、案例、金句、数据、选题。", ["task_id": string, "tags": strings], ["task_id", "tags"], read: false),
       tool("jizuo_mark_used", "用完一条素材后调用：贴上「已使用」标签，并在该记录的笔记里记下用于哪篇内容（used_in）。之后search的unused_only不再返回它。", ["task_id": string, "used_in": string], ["task_id"], read: false),
       tool("jizuo_set_favorite", "设置指定记录的收藏状态。", ["task_id": string, "favorite": flag], ["task_id", "favorite"], read: false),
@@ -61,7 +61,7 @@ public enum MCPTools {
       tool("jizuo_tags_manage", "管理标签。action：rename(tag+name 把标签改名)、merge(tags+name 把多个标签合并到name)、delete(tag 从全库删除该标签)、remove_from_record(task_id+tag 从某条移除该标签)。加标签请用jizuo_add_tags。素材类型也是标签（灵感/观点/案例/金句/数据/选题）。", ["action": string, "tag": string, "tags": strings, "name": string, "task_id": string], ["action"], read: false),
       tool("jizuo_update_record", "修改一条记录的元数据：title改标题；ownership改归属（自有/外部）；material_type改素材类型（灵感/观点/案例/金句/数据/选题，传空字符串表示清空）。只改传入的字段。", ["task_id": string, "title": string, "ownership": string, "material_type": string], ["task_id"], read: false),
       tool("jizuo_write_note", "写/改一条记录的笔记（Markdown，和详情页的笔记同一个）。mode=replace整段替换（默认），append追加到末尾。", ["task_id": string, "body": ["type": "string", "maxLength": 200000], "mode": string], ["task_id", "body"], read: false),
-      tool("jizuo_translate", "用用户在汲作中配置的模型把这条内容翻译成「输出语言」，可能产生模型费用；仅在用户明确要求翻译时调用。需数据发送授权时在App确认。", ["task_id": string], ["task_id"], read: false)
+      tool("jizuo_translate", "用用户在汲作中配置的模型把这条内容翻译成「输出语言」，可能产生模型费用；仅在用户明确要求翻译时调用。这一版正文已经译成当前输出语言时直接返回status=already_done和run_id，不再调用模型；只有用户明确要求重新翻译时才带force=true。需数据发送授权时在App确认。", ["task_id": string, "force": flag], ["task_id"], read: false)
     ]
   }
 

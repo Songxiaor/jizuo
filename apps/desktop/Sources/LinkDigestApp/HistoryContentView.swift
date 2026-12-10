@@ -7700,6 +7700,23 @@ private struct HistoryDetailView: View, Equatable {
         startOnline: { model.requestOnlineTranscription(descriptor, taskID: taskID, model: onlineModel) }
       )
     }
+    // 以前存的视频，本机没有文件（没下载或按设置清理了）：从原链接换最新地址临时转写，
+    // 转完即删，不把视频下回媒体库。
+    if localMediaFileURL == nil, !showsCurrentCapture, model.canTranscribeViaRefreshedLink(detail) {
+      let fetch: HistoryViewModel.VideoDescriptorFetch = { [sessionMediaPlayback] context in
+        try await sessionMediaPlayback.fetchDescriptor(
+          taskID: taskID, platform: context.platform, sourceURL: context.sourceURL, author: context.author
+        )
+      }
+      return .init(
+        canStart: model.canStartRefreshedTranscription,
+        canStartOnline: false,
+        help: "从原链接取最新地址，临时拉到本机识别，转完就删，不占用视频空间；不花钱",
+        start: { model.requestRefreshedRemoteTranscription(taskID: taskID, fetchDescriptor: fetch) },
+        retry: { model.requestRefreshedRemoteTranscription(taskID: taskID, fetchDescriptor: fetch) },
+        startOnline: {}
+      )
+    }
     return nil
   }
   private var showsRemoteCaptureCard: Bool {
@@ -10668,7 +10685,7 @@ private struct HistoryDetailView: View, Equatable {
         if isDouyinCapture, !isDouyinImagePostCapture,
            model.canTranscribeVideo || (showsCurrentCapture && appModel.currentCapture?.mediaDescriptor.map {
              model.canTranscribeCurrentCapture($0, taskID: detail.task.id)
-           } == true) {
+           } == true) || (!showsCurrentCapture && model.canTranscribeViaRefreshedLink(detail)) {
           Text("点上方的「转写」开始")
             .themedFont(.callout)
             .foregroundStyle(.tertiary)
