@@ -13,6 +13,7 @@ struct HistoryContentView: View {
   var providerSettings: ProviderSettingsViewModel
   @ObservedObject var browserSupport: BrowserSupportViewModel
   @ObservedObject var sessionMediaPlayback: SessionMediaPlaybackController
+  var liveRecording: LiveRecordingController? = nil
   @EnvironmentObject private var localImport: LocalImportController
   @Environment(\.openSettings) private var openSettings
   @Environment(\.openWindow) private var openWindow
@@ -753,6 +754,9 @@ struct HistoryContentView: View {
       // 卡片墙和博主页不是三栏布局，没有详情列把「收藏 / 标签 / ⋯」顶到右边，
       // 它们会挤在左上角、压着侧栏分界线（2026-09-25 Syc 截图）。用弹性空白推回右侧。
       ToolbarItemGroup(placement: .primaryAction) {
+        if let liveRecording {
+          LiveRecordingToolbarStatusPill(controller: liveRecording)
+        }
         // 专注阅读、设置、添加 2026-09-23 移走：专注阅读进阅读区「更多」，设置去侧栏底部，
         // 添加去列表列头。顶栏只留「当前这一条」的操作。
         // 批量总结进行中：进度和停止按钮必须一直可见，否则「跑了十几分钟、
@@ -4625,6 +4629,11 @@ struct PlatformNavigationIcon: View {
         .resizable()
         .scaledToFit()
         .frame(width: Self.monochromeSize, height: Self.monochromeSize)
+    } else if host == "weblive" {
+      Image(systemName: "dot.radiowaves.left.and.right")
+        .resizable()
+        .scaledToFit()
+        .frame(width: Self.monochromeSize, height: Self.monochromeSize)
     } else if monochrome, let glyph = PlatformIconCatalog.sidebarGlyph(for: host) {
       Image(nsImage: glyph)
         .renderingMode(.template)
@@ -7689,8 +7698,7 @@ private struct HistoryDetailView: View, Equatable {
        let capture = appModel.currentCapture,
        let captureDescriptor = capture.mediaDescriptor {
       let descriptor = sessionMediaPlayback.cachedDescriptor(for: capture.taskID) ?? captureDescriptor
-      // HLS 流拿不到整段音频，转写走不通；表头下面的状态行会说明。
-      guard descriptor.kind == .directFile else { return nil }
+      guard descriptor.kind == .directFile || descriptor.kind == .hls else { return nil }
       return .init(
         canStart: model.canTranscribeCurrentCapture(descriptor, taskID: taskID),
         canStartOnline: model.canTranscribeCurrentCaptureOnline(descriptor, taskID: taskID, model: onlineModel),
@@ -7721,13 +7729,6 @@ private struct HistoryDetailView: View, Equatable {
   }
   private var showsRemoteCaptureCard: Bool {
     localMediaFileURL == nil && showsCurrentCapture && appModel.currentCapture?.mediaDescriptor != nil
-  }
-  private var isCurrentCaptureHLS: Bool {
-    guard localMediaFileURL == nil, showsCurrentCapture,
-          let capture = appModel.currentCapture,
-          let captureDescriptor = capture.mediaDescriptor else { return false }
-    let descriptor = sessionMediaPlayback.cachedDescriptor(for: capture.taskID) ?? captureDescriptor
-    return descriptor.kind != .directFile
   }
   /// 会话态回到 idle 后，仍以落库的 transcriptionStatus 判断「已经转写过」。
   private var hasCompletedTranscript: Bool {
@@ -7916,12 +7917,6 @@ private struct HistoryDetailView: View, Equatable {
         .themedFont(.caption)
         .foregroundStyle(theme.warning)
         .accessibilityIdentifier("history-video-transcription-read-only")
-    }
-    if isCurrentCaptureHLS {
-      Text("这段视频是流媒体（HLS），暂不支持转写")
-        .themedFont(.caption)
-        .foregroundStyle(.secondary)
-        .accessibilityIdentifier("history-video-transcription-hls")
     }
     if let reason = transcriptTidyVisibleBlockedReason {
       Text(reason)
@@ -10305,11 +10300,41 @@ private struct HistoryDetailView: View, Equatable {
 
   @ViewBuilder
   private func sourceSnapshotReader(_ snapshot: ContentSnapshot, bodyOverride: String? = nil) -> some View {
-        if let notice = captureCompletenessNotice(snapshot.completeness) {
-          Label(notice, systemImage: "exclamationmark.triangle")
-            .foregroundStyle(.secondary)
-            .padding(.bottom, 6)
-            .accessibilityIdentifier("capture-truncated-notice")
+        let isLoginWall = bodyOverride == nil && Self.looksLikeLoginWallBody(snapshot.bodyText)
+        let webOpenAvailable = Self.isWebURL(originalPageURL ?? sourceURL)
+        if isLoginWall {
+          HStack(spacing: DesignTokens.Space.sm) {
+            Label("当前存到的是网站登录页，不是正文。请在浏览器登录后点扩展重抓。", systemImage: "lock.shield")
+              .themedFont(.subheadline)
+              .foregroundStyle(theme.warning)
+            Spacer(minLength: 0)
+            if webOpenAvailable {
+              Button("去浏览器登录重抓") { openSourceURL() }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("在浏览器里打开原页登录，再点右上角汲作扩展保存完整正文或视频")
+                .accessibilityIdentifier("capture-login-wall-open-browser")
+            }
+          }
+          .padding(.horizontal, 10)
+          .padding(.vertical, 8)
+          .background(theme.warning.opacity(0.08), in: RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous))
+          .padding(.bottom, 8)
+          .accessibilityIdentifier("capture-login-wall-notice")
+        } else if let notice = captureCompletenessNotice(snapshot.completeness) {
+          HStack(spacing: DesignTokens.Space.sm) {
+            Label(notice, systemImage: "exclamationmark.triangle")
+              .foregroundStyle(.secondary)
+            if webOpenAvailable {
+              Button("在浏览器打开") { openSourceURL() }
+                .buttonStyle(.plain)
+                .themedFont(.caption, weight: .medium)
+                .foregroundStyle(theme.accent)
+                .help("在浏览器打开原网页，如需登录可用扩展重新保存")
+            }
+          }
+          .padding(.bottom, 6)
+          .accessibilityIdentifier("capture-truncated-notice")
         }
         // 浏览器扩展那条路不经过「添加链接」的报错页拦截，报错页会被原样存下来
         // （2026-09-25 走查：一条 GitHub 记录正文是「Uh oh! There was an error while loading」）。
@@ -11038,6 +11063,15 @@ private struct HistoryDetailView: View, Equatable {
     default:
       return nil
     }
+  }
+
+  /// 判断短正文是否落在了「手机号/短信验证码/扫码登录」壳页上，给用户直达浏览器登录重抓的出口。
+  static func looksLikeLoginWallBody(_ body: String) -> Bool {
+    let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, trimmed.count <= 400 else { return false }
+    let markers = ["登录手机号", "请输入手机号", "获取验证码", "请输入验证码", "短信验证码", "扫码登录", "请先登录"]
+    let hits = markers.filter { trimmed.contains($0) }.count
+    return hits >= 2 || (hits >= 1 && trimmed.count <= 120)
   }
 
   private func openSourceURL() {

@@ -7,13 +7,15 @@ import SwiftUI
 struct LiveRecordingPanelView: View {
   @ObservedObject var controller: LiveRecordingController
   @ObservedObject private var preferences: LiveRecordingPreferences
+  var onOpenTask: ((TaskID) -> Void)?
   @Environment(\.dismiss) private var dismiss
   @Environment(\.appTheme) private var appTheme
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-  init(controller: LiveRecordingController) {
+  init(controller: LiveRecordingController, onOpenTask: ((TaskID) -> Void)? = nil) {
     self.controller = controller
     _preferences = ObservedObject(wrappedValue: controller.preferences)
+    self.onOpenTask = onOpenTask
   }
 
   var body: some View {
@@ -59,7 +61,7 @@ struct LiveRecordingPanelView: View {
           .foregroundStyle(appTheme.secondaryText)
       }
       Spacer()
-      Text("在抖音或小红书直播间点扩展里的「开始录制」")
+      Text("在直播或视频网页点浏览器扩展里的「开始录制」")
         .themedFont(.subheadline)
         .foregroundStyle(appTheme.secondaryText)
     }
@@ -92,7 +94,7 @@ struct LiveRecordingPanelView: View {
     VStack(spacing: DesignTokens.Space.sm) {
       Text("还没有录制")
         .font(.system(size: 15, weight: .medium))
-      Text("打开抖音或小红书直播间，点浏览器扩展里的「开始录制」。录制在后台进行，关掉网页不影响。")
+      Text("打开直播或视频网页，点浏览器扩展里的「开始录制」。录制在后台进行，关掉网页不影响。")
         .themedFont(.callout)
         .foregroundStyle(appTheme.secondaryText)
         .multilineTextAlignment(.center)
@@ -115,9 +117,14 @@ struct LiveRecordingPanelView: View {
         Text(Self.byteCount(item.bytes))
           .font(.system(size: 12, design: .monospaced))
           .foregroundStyle(appTheme.secondaryText)
+        if item.phase == .recording, let rate = Self.rateText(item.bytesPerSecond) {
+          Text(rate)
+            .font(.system(size: 11, design: .monospaced))
+            .foregroundStyle(appTheme.secondaryText.opacity(0.85))
+        }
       }
       HStack(spacing: DesignTokens.Space.sm) {
-        Text("\(item.quality.displayName) · \(item.segmentCount) 段 · 还能录\(LiveRecordingDiskSpace.estimatedHoursText(freeBytes: controller.freeBytes, quality: item.quality))")
+        Text("\(item.quality.displayName) · \(item.segmentCount) 段 · 还能录\(Self.remainingTimeText(freeBytes: controller.freeBytes, item: item))")
           .themedFont(.subheadline)
           .foregroundStyle(appTheme.secondaryText)
         if let title = item.title, !title.isEmpty, title != item.displayName {
@@ -137,6 +144,16 @@ struct LiveRecordingPanelView: View {
             .foregroundStyle(appTheme.secondaryText)
         }
         if item.phase == .completed {
+          if let firstTaskID = item.taskIDs.first, let onOpenTask {
+            Button("去汲作查看") {
+              onOpenTask(firstTaskID)
+              dismiss()
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(appTheme.accent)
+            .controlSize(.small)
+            .accessibilityIdentifier("live-recording-open-task")
+          }
           Button("打开文件") { controller.reveal(item.id) }
             .controlSize(.small)
           if item.isIngesting {
@@ -275,6 +292,25 @@ struct LiveRecordingPanelView: View {
     ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file)
   }
 
+  static func rateText(_ bytesPerSecond: Double) -> String? {
+    guard bytesPerSecond.isFinite, bytesPerSecond >= 1_024 else { return nil }
+    if bytesPerSecond >= 1_000_000 {
+      return String(format: "%.1f MB/s", bytesPerSecond / 1_000_000)
+    }
+    return String(format: "%.0f KB/s", bytesPerSecond / 1_000)
+  }
+
+  /// 优先用当前实测码率估算剩余可录时长，没有实测数据时退回清晰度默认估算。
+  static func remainingTimeText(freeBytes: Int64, item: LiveRecordingController.Item) -> String {
+    guard item.phase == .recording, item.bytesPerSecond >= 64_000 else {
+      return LiveRecordingDiskSpace.estimatedHoursText(freeBytes: freeBytes, quality: item.quality)
+    }
+    let usable = max(0, freeBytes - LiveRecordingDiskSpace.stopFreeBytes)
+    let hours = Double(usable) / (item.bytesPerSecond * 3_600)
+    if hours < 1 { return "不足 1 小时" }
+    return "约 \(Int(hours.rounded(.down))) 小时"
+  }
+
   /// 「移除」只在成品定下来之后出现：入库还没完成时移除，会把入库失败的提示一起弄丢。
   static func showsRemoveButton(phase: LiveRecordingPhase, isIngesting: Bool) -> Bool {
     switch phase {
@@ -291,6 +327,68 @@ struct LiveRecordingPanelView: View {
     case .failed: return true
     case .completed: return failureMessage?.isEmpty == false
     default: return false
+    }
+  }
+}
+
+/// 主窗口顶栏常驻的「直播录制中」胶囊：关掉录制弹窗后仍一眼可见进度，点一下直接拉回面板。
+struct LiveRecordingToolbarStatusPill: View {
+  @ObservedObject var controller: LiveRecordingController
+  @Environment(\.appTheme) private var appTheme
+
+  private var activeItems: [LiveRecordingController.Item] {
+    controller.items.filter { item in
+      switch item.phase {
+      case .recording, .reconnecting, .preparing, .merging: return true
+      case .completed, .failed: return false
+      }
+    }
+  }
+
+  var body: some View {
+    if let first = activeItems.first {
+      Button {
+        controller.isPanelPresented = true
+      } label: {
+        HStack(spacing: 6) {
+          Circle()
+            .fill(first.phase == .merging ? appTheme.accent : appTheme.danger)
+            .frame(width: 7, height: 7)
+          Text(summaryText(first: first, count: activeItems.count))
+            .monospacedDigit()
+            .lineLimit(1)
+        }
+        .themedFont(.callout, weight: .medium)
+        .foregroundStyle(first.phase == .merging ? appTheme.accent : appTheme.danger)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(
+          (first.phase == .merging ? appTheme.accent : appTheme.danger).opacity(0.10),
+          in: Capsule()
+        )
+      }
+      .buttonStyle(.plain)
+      .help("查看直播录制进度或停止录制")
+      .accessibilityLabel("直播录制进行中")
+      .accessibilityIdentifier("live-recording-status-pill")
+    }
+  }
+
+  private func summaryText(first: LiveRecordingController.Item, count: Int) -> String {
+    if count > 1 {
+      return "录制中 \(count) 场"
+    }
+    switch first.phase {
+    case .merging:
+      return "正在合并录播…"
+    case .reconnecting:
+      return "录播重连中…"
+    case .preparing:
+      return "录播连接中…"
+    case .recording:
+      return "录制中 \(LiveRecordingPanelView.duration(first.elapsed)) · \(LiveRecordingPanelView.byteCount(first.bytes))"
+    case .completed, .failed:
+      return "直播录制"
     }
   }
 }

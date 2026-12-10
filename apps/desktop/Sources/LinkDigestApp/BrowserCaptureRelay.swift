@@ -23,7 +23,7 @@ struct BrowserCaptureLauncher: Sendable {
 
   /// ego 是用户日常用的浏览器，优先选它；没有就退回 Chrome。顺序固定，不看谁跑过，
   /// 免得同一个人在不同机器上得到不同的「临时标签落在哪个浏览器」。
-  static let preferenceOrder: [BrowserSupportBrowser] = [.ego, .chrome]
+  static let preferenceOrder: [BrowserSupportBrowser] = [.ego, .chrome, .aside]
 
   func availableBrowser() -> BrowserSupportBrowser? {
     if let forcedBrowser { return forcedBrowser }

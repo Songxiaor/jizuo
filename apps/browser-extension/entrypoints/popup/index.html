@@ -170,6 +170,12 @@
     保存按钮钉在弹窗底部：来源卡、评论预览加起来会超过 Chromium 弹窗 600px 的上限，
     主操作不能跟着滚出视线（2026-09-29 实测视频页要往下滚才看得到「保存」）。
   */
+  main.is-live-focus #action-card { display: none !important; }
+  main.is-live-focus #send:not(.done) {
+    background: var(--card); color: var(--ink); border: 1px solid var(--hairline);
+    box-shadow: none; position: static;
+  }
+  main.is-live-focus #send:not(.done):hover { background: var(--badge); }
   #send:not([hidden]) {
     position: sticky; bottom: 12px; z-index: 1;
     /* 往下盖 12px（底边留白），往上只盖 8px：比卡片与按钮之间 10px 的间距窄，内容放得下时不吃掉上面卡片的下边框。 */
@@ -432,7 +438,7 @@
   <section class="card" id="live-card" hidden>
     <div class="section-head"><h2 id="live-platform">直播</h2><span class="hint" id="live-hint"></span></div>
     <p id="live-title"></p>
-    <div class="live-row">
+    <div class="live-row" id="live-quality-row">
       <label for="live-quality">清晰度</label>
       <select id="live-quality"></select>
     </div>

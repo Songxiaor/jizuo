@@ -59,17 +59,15 @@ extension BrowserSupportBrowser {
   public static let ego = Self(
     id: "ego", displayName: "ego", supportDirectoryRelativePath: "Citro Labs/ego lite",
     appBundleName: "ego lite")
+  /// Aside 浏览器：Chromium 内核，档案目录位于 `~/Library/Application Support/Aside`。
+  public static let aside = Self(
+    id: "aside", displayName: "Aside", supportDirectoryRelativePath: "Aside",
+    appBundleName: "Aside")
 
   /// 当前支持的浏览器。
   ///
-  /// 只有 Chrome。加一个浏览器仍然只是往这张表里加一条数据——manifest 模板字节完全相同，
-  /// 没有一个字段跟浏览器有关。真正要付出的是每加一个都得**真的去验**一遍。
-  ///
-  /// Edge 是被 macOS 挡在门外的：它的档案目录第一段就是 app 名 `Microsoft Edge`，写入时
-  /// 逐段打开目录会被系统拒（EPERM，且不弹授权框），让用户在文件面板里授权也不管用。
-  /// Chrome 走的是 `Google/Chrome`——第一段是厂商目录，不在那条保护规则里。这不是我们
-  /// 做对了什么，是目录命名的运气。
-  public static let allKnown: [BrowserSupportBrowser] = [.chrome, .ego]
+  /// 加一个浏览器只需往这张表里加一条数据——manifest 模板字节完全相同，没有字段跟浏览器有关。
+  public static let allKnown: [BrowserSupportBrowser] = [.chrome, .ego, .aside]
 
   /// 曾经支持、现在不再提供的浏览器。
   ///

@@ -76,4 +76,28 @@ final class GenericLiveAndHLSTests: XCTestCase {
     }
     XCTFail("Expected unsafe stream URL to fail recording via SSRF admit gate")
   }
+
+  func testLiveRecordingPanelRateAndRemainingTimeFormatting() {
+    XCTAssertNil(LiveRecordingPanelView.rateText(0))
+    XCTAssertNil(LiveRecordingPanelView.rateText(512))
+    XCTAssertEqual(LiveRecordingPanelView.rateText(512_000), "512 KB/s")
+    XCTAssertEqual(LiveRecordingPanelView.rateText(1_550_000), "1.6 MB/s")
+
+    var item = LiveRecordingController.Item(
+      id: "rec-1",
+      requestID: "req-1",
+      platform: .generic,
+      pageURL: "https://example.com/live",
+      roomID: "web-example-1",
+      quality: .origin,
+      requestedQuality: .origin,
+      anchorName: nil,
+      title: "测试直播",
+      startedAt: Date()
+    )
+    item.phase = .recording
+    item.bytesPerSecond = 2_000_000 // ~7.2 GB/hour
+    let text = LiveRecordingPanelView.remainingTimeText(freeBytes: 16_000_000_000, item: item)
+    XCTAssertEqual(text, "约 2 小时")
+  }
 }

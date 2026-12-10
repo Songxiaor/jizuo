@@ -44,6 +44,7 @@ final class LiveRecordingController: ObservableObject {
     var segmentCount = 0
     var elapsed: TimeInterval = 0
     var bytes: Int64 = 0
+    var bytesPerSecond: Double = 0
     var fileURL: URL?
     var additionalFileURLs: [URL] = []
     var stopReason: LiveRecordingStopReason?
@@ -383,6 +384,7 @@ final class LiveRecordingController: ObservableObject {
         update(id) { state in
           state.elapsed = recordedSeconds
           state.bytes = Self.totalSize(segments)
+          state.bytesPerSecond = 0
         }
         if consecutiveEmptySegments >= 3 {
           action = machine.handle(.recordingKeptFailing)
@@ -553,17 +555,29 @@ final class LiveRecordingController: ObservableObject {
       let start = Date()
       var lastSize: Int64 = 0
       var lastGrowth = Date()
+      var samples: [(date: Date, bytes: Int64)] = [(start, 0)]
       var tick = 0
       while !Task.isCancelled {
         try? await Task.sleep(for: .seconds(1))
         guard !Task.isCancelled, let self else { return }
         tick += 1
+        let now = Date()
         let size = Self.fileSize(fileURL)
-        let elapsed = baseElapsed + Date().timeIntervalSince(start)
+        samples.append((now, size))
+        if samples.count > 4 { samples.removeFirst(samples.count - 4) }
+        let rate: Double = {
+          guard let oldest = samples.first else { return 0 }
+          let dt = now.timeIntervalSince(oldest.date)
+          let delta = size - oldest.bytes
+          guard dt >= 0.5, delta > 0 else { return 0 }
+          return Double(delta) / dt
+        }()
+        let elapsed = baseElapsed + now.timeIntervalSince(start)
         self.update(id) { state in
           if state.phase == .recording {
             state.elapsed = elapsed
             state.bytes = baseBytes + size
+            state.bytesPerSecond = rate
           }
         }
         if size > lastSize {

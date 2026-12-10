@@ -18,20 +18,22 @@ final class BrowserRegistryTests: XCTestCase {
     XCTAssertEqual(BrowserSupportBrowser.edge.id, "edge")
     XCTAssertEqual(BrowserSupportBrowser.brave.id, "brave")
     XCTAssertEqual(BrowserSupportBrowser.ego.id, "ego")
+    XCTAssertEqual(BrowserSupportBrowser.aside.id, "aside")
   }
 
-  /// 支持面是 Chrome 和 ego。这条不是为了锁死数量，是为了让「悄悄多支持了一个」
-  /// 必须显式改测试——支持一个浏览器意味着验过它，不是把名字列进表里。
-  ///
-  /// ego 的加入经过界面走查（2026-10-12 #18）：Syc 日常用的就是它，原来设置页
-  /// 只列 Chrome 是漏识别。
+  /// 支持面是 Chrome、ego 和 Aside（均已在本机实测 NativeMessagingHosts 通路）。
   func testKnownBrowsersAreChromeAndEgo() {
-    XCTAssertEqual(BrowserSupportBrowser.allKnown.map(\.id), ["chrome", "ego"])
+    XCTAssertEqual(BrowserSupportBrowser.allKnown.map(\.id), ["chrome", "ego", "aside"])
     XCTAssertEqual(BrowserSupportBrowser.ego.supportDirectoryRelativePath, "Citro Labs/ego lite")
     XCTAssertEqual(BrowserSupportBrowser.ego.appBundleName, "ego lite")
     XCTAssertEqual(
       BrowserSupportBrowser.ego.nativeMessagingRelativePath,
       "Library/Application Support/Citro Labs/ego lite/NativeMessagingHosts")
+    XCTAssertEqual(BrowserSupportBrowser.aside.supportDirectoryRelativePath, "Aside")
+    XCTAssertEqual(BrowserSupportBrowser.aside.appBundleName, "Aside")
+    XCTAssertEqual(
+      BrowserSupportBrowser.aside.nativeMessagingRelativePath,
+      "Library/Application Support/Aside/NativeMessagingHosts")
   }
 
   /// Edge 不是「忘了加」，是被 macOS 挡住的：它的档案目录第一段就是 app 名，写入时逐段

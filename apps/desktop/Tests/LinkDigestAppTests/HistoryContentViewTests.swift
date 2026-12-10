@@ -2191,7 +2191,7 @@ final class HistoryContentViewTests: XCTestCase {
     XCTAssertFalse(preview.contains("VideoMediaDownloader"))
     XCTAssertFalse(preview.contains("remote-transcribe-partial"), "streaming body belongs in the source pane")
 
-    // 表头上的转写按钮：本地视频和当前远程视频走各自的接口，HLS 明确说不支持。
+    // 表头上的转写按钮：本地视频和当前远程视频（直链或 HLS）走各自的接口。
     let content = appSource("HistoryContentView.swift")
     let action = section(
       in: content,
@@ -2200,10 +2200,10 @@ final class HistoryContentViewTests: XCTestCase {
     )
     XCTAssertTrue(action.contains("model.requestTranscription()"))
     XCTAssertTrue(action.contains("model.requestRemoteTranscription(descriptor, taskID: taskID)"))
-    XCTAssertTrue(action.contains("guard descriptor.kind == .directFile else { return nil }"))
+    XCTAssertTrue(action.contains("guard descriptor.kind == .directFile || descriptor.kind == .hls else { return nil }"))
     for identifier in [
       "history-video-transcription-start", "history-video-transcription-retry",
-      "history-video-transcription-cancel", "history-video-transcription-hls",
+      "history-video-transcription-cancel",
     ] {
       XCTAssertTrue(content.contains(identifier), "missing \(identifier)")
     }

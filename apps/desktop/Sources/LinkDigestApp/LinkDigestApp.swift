@@ -1854,7 +1854,8 @@ struct MainWindowLaunchGuard: ViewModifier {
         manualLink: manualLink,
         providerSettings: providerSettings,
         browserSupport: browserSupport,
-        sessionMediaPlayback: sessionMediaPlayback
+        sessionMediaPlayback: sessionMediaPlayback,
+        liveRecording: liveRecording
       )
         .environmentObject(localImport)
         .localImportDropTarget(localImport)
@@ -1862,7 +1863,12 @@ struct MainWindowLaunchGuard: ViewModifier {
           LocalImportStatusSheet(controller: localImport)
         }
         .sheet(isPresented: $liveRecording.isPanelPresented) {
-          LiveRecordingPanelView(controller: liveRecording)
+          LiveRecordingPanelView(
+            controller: liveRecording,
+            onOpenTask: { taskID in
+              historyModel.reveal(taskID: taskID)
+            }
+          )
         }
         .onReceive(NotificationCenter.default.publisher(for: .companionNoteSyncDidFinish)) { _ in
           historyModel.reload()

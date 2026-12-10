@@ -163,9 +163,11 @@ const liveCard = document.querySelector<HTMLElement>("#live-card")!;
 const livePlatform = document.querySelector<HTMLHeadingElement>("#live-platform")!;
 const liveHint = document.querySelector<HTMLSpanElement>("#live-hint")!;
 const liveTitle = document.querySelector<HTMLParagraphElement>("#live-title")!;
+const liveQualityRow = document.querySelector<HTMLElement>("#live-quality-row");
 const liveQuality = document.querySelector<HTMLSelectElement>("#live-quality")!;
 const liveStart = document.querySelector<HTMLButtonElement>("#live-start")!;
 const liveNote = document.querySelector<HTMLParagraphElement>("#live-note")!;
+const mainContainer = document.querySelector<HTMLElement>("main");
 closePopup.addEventListener("click", () => window.close());
 
 let selectedAction: PopupCaptureAction = "save";
@@ -391,6 +393,7 @@ async function setupLiveRecording(): Promise<void> {
         livePlatform.textContent = "网页实时流";
         liveHint.textContent = "WebRTC";
         liveTitle.hidden = true;
+        if (liveQualityRow) liveQualityRow.hidden = true;
         liveQuality.replaceChildren();
         liveStart.disabled = true;
         liveStart.textContent = "暂不可直录";
@@ -403,6 +406,8 @@ async function setupLiveRecording(): Promise<void> {
   }
 
   liveCard.hidden = false;
+  if (liveQualityRow) liveQualityRow.hidden = false;
+  mainContainer?.classList.add("is-live-focus");
   livePlatform.textContent = info.platform === "douyin"
     ? "抖音直播"
     : info.platform === "xiaohongshu"
