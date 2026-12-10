@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  extractStreamURLsFromObjects,
   genericOriginReferer,
   genericRoomID,
   inspectGenericPageMedia,
@@ -116,6 +117,38 @@ describe("generic-media pure helpers", () => {
     expect(webrtc.liveRoom).toBeNull();
     expect(webrtc.upgradedMedia).toBeNull();
     expect(webrtc.hasWebRTC).toBe(true);
+  });
+
+  it("extracts hidden HLS/FLV URLs from TCPlayer and Vue runtime state safely with circular refs", () => {
+    const tcPlayer: Record<string, unknown> = {
+      options_: {
+        multiResolution: {
+          sources: {
+            webrtc: [{ src: "webrtc://live.example.test/app/stream" }],
+            jianrong: [{ src: "https://hls.example.test/live/stream_backup.m3u8?txSecret=1" }],
+          },
+        },
+      },
+    };
+    // 故意制造循环引用，验证有界遍历不死循环。
+    tcPlayer.self = tcPlayer;
+
+    const vueVM: Record<string, unknown> = {
+      details: {
+        webPullAddress: "webrtc://live.example.test/app/stream",
+        hlsPullAddress: "https://hls.example.test/live/from_vue.m3u8?sign=2",
+        transcodeTemplateList: [
+          { tag: "hd", pullAddress: "https://flv.example.test/live/hd.flv?sign=3" },
+        ],
+      },
+    };
+    vueVM.$parent = vueVM;
+
+    const urls = extractStreamURLsFromObjects([tcPlayer, vueVM]);
+    expect(urls).toContain("https://hls.example.test/live/stream_backup.m3u8?txSecret=1");
+    expect(urls).toContain("https://hls.example.test/live/from_vue.m3u8?sign=2");
+    expect(urls).toContain("https://flv.example.test/live/hd.flv?sign=3");
+    expect(urls.some((u) => u.startsWith("webrtc://"))).toBe(false);
   });
 
   it("validates generic liveRecording messages against the live-recording schema", () => {

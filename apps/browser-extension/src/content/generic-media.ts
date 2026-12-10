@@ -43,6 +43,117 @@ const DEDICATED_NON_GENERIC_HOSTS = [
 ] as const;
 
 const QUALITY_SLOTS: readonly LiveQualityKey[] = ["origin", "hd", "sd", "ld"];
+const STREAM_URL_PATTERN = /^https?:\/\/[^\s"'<>]+?\.(?:m3u8|flv|mp4|mov|m4v)(?:[?#][^\s"'<>]*)?$/iu;
+
+/**
+ * 从当前页面已初始化的播放器实例（TCPlayer / Video.js / Aliplayer / xgplayer 等）
+ * 与前端组件内存状态（Vue `__vue__` / `__vueParentComponent` 等）中有界扫描已下发的
+ * 公开 HTTP(S) 流地址（`.m3u8` / `.flv` / `.mp4` / `.mov` / `.m4v`）。
+ *
+ * 用于画面当前走 WebRTC（`srcObject`）且页面隐藏了「线路切换」按钮时，直接读出
+ * 播放器配置里已经下发的备用 HLS / FLV 线路。纯只读遍历，防循环引用、有深度与节点上限。
+ */
+export function extractStreamURLsFromObjects(
+  roots: readonly unknown[],
+  limits: { maxDepth?: number; maxNodes?: number } = {},
+): string[] {
+  const maxDepth = limits.maxDepth ?? 7;
+  const maxNodes = limits.maxNodes ?? 1200;
+  const found: string[] = [];
+  const seenObjects = new WeakSet<object>();
+  const queue: Array<{ value: unknown; depth: number }> = [];
+
+  for (const root of roots) {
+    if (root && typeof root === "object") {
+      queue.push({ value: root, depth: 0 });
+    }
+  }
+
+  let visited = 0;
+  const skipKey = (key: string): boolean =>
+    key.startsWith("__")
+    || key === "$el"
+    || key === "$root"
+    || key === "$children"
+    || key === "$slots"
+    || key === "$scopedSlots"
+    || key === "$vnode"
+    || key === "_vnode"
+    || key === "vnode"
+    || key === "subTree"
+    || key === "window"
+    || key === "document"
+    || key === "parentNode"
+    || key === "parentElement"
+    || key === "ownerDocument"
+    || key === "view"
+    || key === "style"
+    || key === "classList";
+
+  while (queue.length > 0 && visited < maxNodes) {
+    const current = queue.shift()!;
+    const { value, depth } = current;
+    if (typeof value === "string") {
+      const trimmed = value.trim();
+      if (trimmed.length <= 8192 && STREAM_URL_PATTERN.test(trimmed)) {
+        found.push(trimmed);
+      }
+      continue;
+    }
+    if (!value || typeof value !== "object") continue;
+    if (seenObjects.has(value)) continue;
+    // 跳过 DOM 节点与 Window（只扫纯 JS 数据与播放器配置对象）。
+    if (typeof Node !== "undefined" && value instanceof Node) continue;
+    if (typeof Window !== "undefined" && value instanceof Window) continue;
+    seenObjects.add(value);
+    visited += 1;
+    if (depth >= maxDepth) continue;
+
+    if (Array.isArray(value)) {
+      const len = Math.min(value.length, 64);
+      for (let i = 0; i < len; i += 1) {
+        try {
+          const item = value[i];
+          if (typeof item === "string" || (item && typeof item === "object")) {
+            queue.push({ value: item, depth: depth + 1 });
+          }
+        } catch {
+          // ignore getter errors
+        }
+      }
+      continue;
+    }
+
+    let keys: string[];
+    try {
+      keys = Object.keys(value);
+    } catch {
+      continue;
+    }
+    // 优先遍历最可能存放流地址的字段，避免被大对象其他字段提前耗尽节点预算。
+    const priority = keys.filter((k) =>
+      /hls|flv|pull|play|stream|source|video|media|multiResolution|transcode|detail|option|url|address|config|data|setupState|proxy|props/iu.test(k),
+    );
+    const ordered = priority.length > 0
+      ? [...priority, ...keys.filter((k) => !priority.includes(k))]
+      : keys;
+    const limit = Math.min(ordered.length, 80);
+    for (let i = 0; i < limit; i += 1) {
+      const key = ordered[i]!;
+      if (skipKey(key)) continue;
+      try {
+        const next = (value as Record<string, unknown>)[key];
+        if (typeof next === "string" || (next && typeof next === "object")) {
+          queue.push({ value: next, depth: depth + 1 });
+        }
+      } catch {
+        // ignore getter errors
+      }
+    }
+  }
+
+  return found;
+}
 
 function hostMatches(host: string, domain: string): boolean {
   return host === domain || host.endsWith(`.${domain}`);
