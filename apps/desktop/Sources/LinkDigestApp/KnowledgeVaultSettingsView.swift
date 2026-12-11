@@ -25,7 +25,7 @@ struct KnowledgeVaultSettingsView: View {
       SettingsPageHeader(
         title: "知识库",
         symbol: "books.vertical",
-        caption: "导出到 Obsidian 等笔记库文件夹",
+        caption: "同步导出到 Obsidian 等外部知识库文件夹（汲作本身即可直接作 AI 知识库）",
         fill: SettingsCategoryChip.fill(for: "knowledgeVault", theme: appTheme)
       )
 

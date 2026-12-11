@@ -30,7 +30,10 @@ struct SiteLoginSettingsView: View {
   @ObservedObject var mediaStorage: MediaStorageSettingsViewModel
   @ObservedObject var browserSupport: BrowserSupportViewModel
   var openBrowserSupport: () -> Void
+  var webLoginCapture: GenericWebCaptureController? = nil
   @State private var browserOpenError: String?
+  @State private var confirmClearGenericWebSession = false
+  @State private var genericWebSessionNotice: String?
   @ObservedObject private var xSession = SiteSessionController.x
   @ObservedObject private var bilibiliSession = SiteSessionController.bilibili
   @ObservedObject private var douyinSession = SiteSessionController.douyin
@@ -78,6 +81,9 @@ struct SiteLoginSettingsView: View {
     )
 
     sitesCard
+    if webLoginCapture != nil {
+      genericWebLoginCard
+    }
     browserConnectionCard
 
     // 原来「无需登录」单独占一张列着 YouTube/X 的整卡——这两个站在这页没有
@@ -139,7 +145,52 @@ struct SiteLoginSettingsView: View {
     } message: {
       Text("下次要重新登录。已存的内容不受影响，只是要登录才能看的内容，重新登录前存不到。")
     }
+    .confirmationDialog(
+      "清除通用网页登录窗口的全部会话？",
+      isPresented: $confirmClearGenericWebSession,
+      titleVisibility: .visible
+    ) {
+      Button("清除登录态", role: .destructive) {
+        Task {
+          await webLoginCapture?.clearSession()
+          genericWebSessionNotice = "已清除通用网页登录态。"
+        }
+      }
+      Button("取消", role: .cancel) {}
+    } message: {
+      Text("只清除内置登录采集窗里的网站 Cookie 与本地存储，不影响外部浏览器和已存资料。")
+    }
     .accessibilityIdentifier("site-login-settings")
+  }
+
+  private var genericWebLoginCard: some View {
+    VStack(alignment: .leading, spacing: DesignTokens.Space.sm) {
+      HStack(alignment: .center, spacing: DesignTokens.Space.md) {
+        VStack(alignment: .leading, spacing: 3) {
+          Text("通用网页登录采集")
+            .themedFont(.headline)
+          Text("支持任意需手机号或扫码登录的私域课、直播与付费站；同站登录一次后自动记住。")
+            .themedFont(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        Spacer(minLength: DesignTokens.Space.md)
+        Button("清除登录态") { confirmClearGenericWebSession = true }
+          .buttonStyle(.appQuiet)
+          .accessibilityIdentifier("site-login-generic-clear")
+        Button("打开窗口") { webLoginCapture?.open() }
+          .buttonStyle(.appNormal)
+          .accessibilityIdentifier("site-login-generic-open")
+      }
+      if let genericWebSessionNotice {
+        Text(genericWebSessionNotice)
+          .themedFont(.caption)
+          .foregroundStyle(appTheme.success)
+      }
+    }
+    .padding(.vertical, DesignTokens.Space.md)
+    .padding(.horizontal, DesignTokens.Space.lg)
+    .modifier(SettingsThemedCardChrome())
   }
 
   /// 浏览器登录这一段也进一张卡：原来它裸露在站点卡下面，和上面的卡片风格断裂。

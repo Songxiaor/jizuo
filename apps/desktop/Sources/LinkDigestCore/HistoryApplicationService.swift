@@ -274,4 +274,82 @@ public struct HistoryApplicationService: Sendable {
   public func isMediaContentReferenced(contentSHA256: String) throws -> Bool {
     try repository.isMediaContentReferenced(contentSHA256: contentSHA256)
   }
+
+  public func libraryAuditRecords() throws -> [LibraryAuditRecord] {
+    try repository.libraryAuditRecords()
+  }
+
+  /// 安全合并重复条目：把副条的标签、合集归属、收藏状态与个人笔记无损并入主条，
+  /// 然后把副条移入回收站（30 天内随时可一键恢复，绝不做不可逆永久删除）。
+  public func mergeDuplicates(
+    keepID: TaskID,
+    removeIDs: [TaskID],
+    nowMilliseconds: Int64
+  ) throws -> DuplicateMergeResult {
+    let targets = Array(NSOrderedSet(array: removeIDs).compactMap { $0 as? TaskID }).filter { $0 != keepID }
+    guard !targets.isEmpty else { throw RepositoryFailure.invalidInput }
+    let keepDetail = try detail(taskID: keepID)
+    var keepHasFavorite = keepDetail.isFavorite
+    var keepNote = (try? annotationStore?.loadNote(taskID: keepID))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+    var validRemovals: [TaskID] = []
+    var mergedTagNames: [String] = []
+    var mergedCollections = Set<CollectionID>()
+    var mergedNoteCount = 0
+
+    for removeID in targets {
+      guard let removeDetail = try? detail(taskID: removeID) else { continue }
+      validRemovals.append(removeID)
+      for tag in removeDetail.tags where !MaterialCatalog.protectedTagNormalizedNames.contains(tag.normalizedName) {
+        mergedTagNames.append(tag.name)
+      }
+      if removeDetail.isFavorite && !keepHasFavorite {
+        try setFavorite(true, for: keepID)
+        keepHasFavorite = true
+      }
+      if let colStore = collectionStore {
+        let cols = (try? colStore.collections(containing: removeID)) ?? []
+        for col in cols {
+          if ((try? colStore.addTasks([keepID], toCollection: col.id)) ?? 0) > 0 {
+            mergedCollections.insert(col.id)
+          }
+        }
+      }
+      if let noteStore = annotationStore,
+         let extraNote = (try? noteStore.loadNote(taskID: removeID))?.trimmingCharacters(in: .whitespacesAndNewlines),
+         !extraNote.isEmpty,
+         !keepNote.contains(extraNote) {
+        keepNote = keepNote.isEmpty
+          ? extraNote
+          : keepNote + "\n\n---\n（合并自重复条目）\n" + extraNote
+        try noteStore.saveNote(taskID: keepID, body: keepNote, updatedAtMilliseconds: nowMilliseconds)
+        mergedNoteCount += 1
+      }
+    }
+
+    guard !validRemovals.isEmpty else { throw RepositoryFailure.notFound }
+
+    var addedTags = 0
+    if !mergedTagNames.isEmpty {
+      let existingNorms = Set(keepDetail.tags.map(\.normalizedName))
+      let freshTags = mergedTagNames.filter {
+        guard let norm = HistoryTagNormalizer.normalized($0)?.normalizedName else { return false }
+        return !existingNorms.contains(norm)
+      }
+      if !freshTags.isEmpty {
+        let beforeCount = existingNorms.count
+        let afterTags = (try? addTags(freshTags, to: keepID)) ?? keepDetail.tags
+        addedTags = max(0, Set(afterTags.map(\.normalizedName)).count - beforeCount)
+      }
+    }
+
+    let trashed = try moveToTrash(taskIDs: Set(validRemovals))
+    return DuplicateMergeResult(
+      keepID: keepID,
+      trashedIDs: trashed,
+      mergedTagCount: addedTags,
+      mergedCollectionCount: mergedCollections.count,
+      mergedNoteCount: mergedNoteCount
+    )
+  }
 }

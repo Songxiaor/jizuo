@@ -165,4 +165,29 @@ final class MCPProtocolTests: XCTestCase {
     XCTAssertNoThrow(try MCPTools.validate(name: "jizuo_methods_manage", arguments: ["action": "add", "body": "先给一个反直觉的数据，再解释原因"]))
     XCTAssertNoThrow(try MCPTools.validate(name: "jizuo_topics", arguments: ["verdict": "pending", "limit": 10]))
   }
+
+  func testLibraryCleanupToolsAreListedWithCorrectPermissions() throws {
+    let tools = MCPTools.definitions
+    func readOnly(_ name: String) throws -> Bool? {
+      let tool = try XCTUnwrap(tools.first { $0["name"] as? String == name })
+      return (tool["annotations"] as? [String: Any])?["readOnlyHint"] as? Bool
+    }
+    XCTAssertEqual(try readOnly("jizuo_audit_duplicates"), true)
+    XCTAssertEqual(try readOnly("jizuo_merge_duplicates"), false)
+    XCTAssertEqual(try readOnly("jizuo_move_to_trash"), false)
+    XCTAssertFalse(tools.contains { ($0["name"] as? String ?? "").contains("delete") })
+
+    XCTAssertNoThrow(try MCPTools.validate(name: "jizuo_audit_duplicates", arguments: [:]))
+    XCTAssertNoThrow(try MCPTools.validate(name: "jizuo_audit_duplicates", arguments: ["include_semantic": false, "limit": 20]))
+    XCTAssertThrowsError(try MCPTools.validate(name: "jizuo_audit_duplicates", arguments: ["limit": 0]))
+    XCTAssertThrowsError(try MCPTools.validate(name: "jizuo_audit_duplicates", arguments: ["include_semantic": "yes"]))
+
+    XCTAssertNoThrow(try MCPTools.validate(name: "jizuo_merge_duplicates", arguments: ["keep_task_id": "t1", "remove_task_ids": ["t2", "t3"]]))
+    XCTAssertThrowsError(try MCPTools.validate(name: "jizuo_merge_duplicates", arguments: ["keep_task_id": "t1", "remove_task_ids": []]))
+    XCTAssertThrowsError(try MCPTools.validate(name: "jizuo_merge_duplicates", arguments: ["remove_task_ids": ["t2"]]))
+
+    XCTAssertNoThrow(try MCPTools.validate(name: "jizuo_move_to_trash", arguments: ["task_ids": ["t1"], "reason": "登录页废页"]))
+    XCTAssertThrowsError(try MCPTools.validate(name: "jizuo_move_to_trash", arguments: ["task_ids": []]))
+    XCTAssertThrowsError(try MCPTools.validate(name: "jizuo_move_to_trash", arguments: ["task_ids": (0..<21).map { "t\($0)" }]))
+  }
 }

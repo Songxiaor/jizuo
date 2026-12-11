@@ -24,6 +24,7 @@ struct BrowserSupportSettingsView: View {
   /// 等待确认「断开」的浏览器。断开之后这个浏览器再点同步就送不进来了，
   /// 而且它长得和「重新检查」一样低调，误点的代价不小——先问一句。
   @State private var pendingDisconnect: BrowserSupportBrowser?
+  @State private var copiedExtensionsURL = false
 
   /// 有没有一个浏览器的通道已经通了。通了之后安装步骤就是噪音。
   private var hasConnectedBrowser: Bool {
@@ -75,7 +76,22 @@ struct BrowserSupportSettingsView: View {
             if showsInstallStepsBlock {
               VStack(alignment: .leading, spacing: 16) {
                 VStack(alignment: .leading, spacing: 6) {
-                  installStep(1, "打开浏览器的扩展管理页")
+                  HStack(spacing: 8) {
+                    installStep(1, "打开浏览器的扩展管理页（chrome://extensions）")
+                    Button(copiedExtensionsURL ? "已复制" : "复制地址") {
+                      NSPasteboard.general.clearContents()
+                      NSPasteboard.general.setString("chrome://extensions", forType: .string)
+                      copiedExtensionsURL = true
+                      Task {
+                        try? await Task.sleep(for: .seconds(1.5))
+                        copiedExtensionsURL = false
+                      }
+                    }
+                    .buttonStyle(.borderless)
+                    .themedFont(.caption, weight: .medium)
+                    .foregroundStyle(appTheme.accent)
+                    .accessibilityIdentifier("browser-support-copy-extensions-url")
+                  }
                   installStep(2, "开启「开发者模式」")
                   installStep(3, "选择「加载已解压的扩展程序」，再选下面打开的文件夹")
                 }

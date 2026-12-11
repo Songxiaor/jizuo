@@ -168,6 +168,12 @@ final class SemanticSearchService {
     }
   }
 
+  /// 找出本机语义向量高度相似的条目对（默认余弦相似度 >= 0.92），供资料库查重复用。
+  func highSimilarityPairs(threshold: Float = 0.92, limit: Int = 40) async -> [(TaskID, TaskID, Double)] {
+    guard isReady else { return [] }
+    return await engine.highSimilarityPairs(threshold: threshold, limit: limit)
+  }
+
   private func reconcile() async {
     guard let history, isEnabled else { return }
     let before = state
@@ -202,6 +208,13 @@ final class SemanticSearchService {
 actor SemanticSearchEngine {
   private var embedder: BGETextEmbedder?
   private var index = SemanticIndex(modelID: EmbeddingModelInstaller.modelID, dimension: BGETextEmbedder.dimension)
+
+  func highSimilarityPairs(threshold: Float, limit: Int) -> [(TaskID, TaskID, Double)] {
+    index.similarPairs(threshold: threshold, limit: limit).compactMap { a, b, score in
+      guard let idA = TaskID(a), let idB = TaskID(b) else { return nil }
+      return (idA, idB, Double(score))
+    }
+  }
 
   func load(modelDirectory: URL, indexURL: URL) throws -> Int {
     embedder = try BGETextEmbedder(directory: modelDirectory)

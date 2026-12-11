@@ -71,7 +71,10 @@ public enum MCPTools {
       tool("jizuo_pieces_manage", "管理工作台创作件。action：create(必填spark，可选title/body/task_ids挂初始素材)、add_materials(piece_id+task_ids)、remove_materials(piece_id+task_ids)、write_draft(piece_id+body，可选title和mode=replace|append，把初稿或修改稿直接写进工作台)、set_stage(piece_id+stage：spark/collect/draft/polish/done/auto)。", ["action": string, "piece_id": string, "spark": string, "title": string, "body": longText, "mode": string, "stage": string, "task_ids": strings], ["action"], read: false),
       tool("jizuo_methods", "读取工作台「方法库」里的可复用写作方法。enabled_only=true只返回当前启用中、会进入起草提示词的方法。", ["enabled_only": flag]),
       tool("jizuo_methods_manage", "管理工作台「方法库」。action：add(body，必须是一个可执行动作且不少于12字，过不了方法入库质检会返回原因)、set_enabled(method_id+enabled启停一条方法)。", ["action": string, "method_id": string, "body": string, "enabled": flag], ["action"], read: false),
-      tool("jizuo_topics", "读取工作台「每日选题板」的选题候选（含标题、摘要、关联素材task_ids、是否破圈项及状态verdict：pending/taken/declined）。", ["verdict": string, "limit": limit])
+      tool("jizuo_topics", "读取工作台「每日选题板」的选题候选（含标题、摘要、关联素材task_ids、是否破圈项及状态verdict：pending/taken/declined）。", ["verdict": string, "limit": limit]),
+      tool("jizuo_audit_duplicates", "只读扫描整个资料库，找出重复抓取的条目（链接参数/路径不同、同媒体文件、正文相同、同来源同名及可选本地语义高相似）与抓废的登录墙/报错空壳，并给出每组推荐保留的主条(recommended_keep_id)和建议合并清理的副条(recommended_trash_ids)。不会修改任何数据。", ["include_semantic": flag, "limit": limit]),
+      tool("jizuo_merge_duplicates", "安全合并一组重复条目：把 remove_task_ids 的标签、合集归属、收藏状态与个人笔记无损并入 keep_task_id，然后把副条移入回收站（30天内可在汲作回收站随时恢复，绝不做永久删除）。", ["keep_task_id": string, "remove_task_ids": strings], ["keep_task_id", "remove_task_ids"], read: false),
+      tool("jizuo_move_to_trash", "把确认无用的废页（如登录页外壳、报错页或多余重复）安全移入回收站（一次最多20条，30天内可在汲作回收站随时恢复，绝不做永久删除）。", ["task_ids": strings, "reason": string], ["task_ids"], read: false)
     ]
   }
 

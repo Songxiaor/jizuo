@@ -8,6 +8,7 @@ struct MediaStorageSettingsView: View {
   @Environment(\.appTheme) private var appTheme
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @ObservedObject var model: MediaStorageSettingsViewModel
+  var liveRecording: LiveRecordingController? = nil
   /// 删除扫出来的那份清单前先问一句：这些是已经落在本机磁盘上的视频文件，删了就没了。
   @State private var isUnusedDeletionConfirmationPresented = false
   /// 「恢复默认」会让之后的视频改存到 App 自己的目录，是一次会改变落盘位置的动作。
@@ -261,6 +262,10 @@ struct MediaStorageSettingsView: View {
         Text(cleanupConfirmationMessage)
       }
 
+      if let liveRecording {
+        liveRecordingSettingsCard(liveRecording)
+      }
+
       if case let .failed(message) = model.state {
         Text(message)
           .foregroundStyle(appTheme.danger)
@@ -276,6 +281,57 @@ struct MediaStorageSettingsView: View {
   /// `quickAnimation` 在减弱动态下仍有 0.1s 插值，只用于文字和色块的淡变。
   private var layoutAnimation: Animation? {
     reduceMotion ? nil : DesignTokens.Motion.quick
+  }
+
+  private func liveRecordingSettingsCard(_ controller: LiveRecordingController) -> some View {
+    let ffmpegURL = FFmpegLocator.locate()
+    let hasProbe = ffmpegURL.flatMap { FFmpegLocator.probeURL(near: $0) } != nil
+    return SettingsRowGroup {
+      SettingsRow(
+        title: "直播录制位置",
+        caption: "直播录播与 HLS 后台录制文件存放在这里"
+      ) {
+        HStack(spacing: DesignTokens.Space.sm) {
+          Text(controller.preferences.displayPath)
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .foregroundStyle(.secondary)
+          Button("更改文件夹") { chooseLiveRecordingDirectory(controller) }
+            .buttonStyle(.appNormal)
+          if controller.preferences.customDirectoryPath != nil {
+            Button("恢复默认") { controller.preferences.setDirectory(nil) }
+              .buttonStyle(.appNormal)
+          }
+        }
+      }
+      SettingsRow(
+        title: "录制组件（ffmpeg）",
+        caption: ffmpegURL != nil
+          ? (hasProbe ? "ffmpeg 与 ffprobe 均已就绪，可用于直播录制与 HLS 下载" : "ffmpeg 已就绪（缺少 ffprobe，断线换编码场次可能无法自动合并）")
+          : "未检测到 ffmpeg；可执行 brew install ffmpeg 后用于直播录制与 HLS 下载"
+      ) {
+        HStack(spacing: 6) {
+          Circle()
+            .fill(ffmpegURL != nil ? appTheme.success : appTheme.warning)
+            .frame(width: 7, height: 7)
+          Text(ffmpegURL != nil ? "已就绪" : "未安装")
+            .themedFont(.subheadline)
+            .foregroundStyle(ffmpegURL != nil ? appTheme.success : appTheme.warning)
+        }
+        .accessibilityIdentifier("media-storage-ffmpeg-status")
+      }
+    }
+  }
+
+  private func chooseLiveRecordingDirectory(_ controller: LiveRecordingController) {
+    let panel = NSOpenPanel()
+    panel.canChooseDirectories = true
+    panel.canChooseFiles = false
+    panel.allowsMultipleSelection = false
+    panel.prompt = "用这个文件夹"
+    panel.directoryURL = controller.preferences.recordingDirectory
+    guard panel.runModal() == .OK, let url = panel.url else { return }
+    controller.preferences.setDirectory(url)
   }
 
   private var quickAnimation: Animation {

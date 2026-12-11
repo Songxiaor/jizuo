@@ -1284,6 +1284,7 @@ struct MainWindowLaunchGuard: ViewModifier {
   @StateObject private var localImport: LocalImportController
   @StateObject private var liveRecording: LiveRecordingController
   @StateObject private var webLoginCapture = GenericWebCaptureController()
+  @StateObject private var libraryCleanup = LibraryCleanupController()
   @StateObject private var quickCapture = QuickCaptureController()
   @State private var didBootstrap = false
   /// 注入 `\.appTheme` 用。视图各自读 AppStorage 会重复三行样板，
@@ -1857,7 +1858,8 @@ struct MainWindowLaunchGuard: ViewModifier {
         browserSupport: browserSupport,
         sessionMediaPlayback: sessionMediaPlayback,
         liveRecording: liveRecording,
-        webLoginCapture: webLoginCapture
+        webLoginCapture: webLoginCapture,
+        libraryCleanup: libraryCleanup
       )
         .environmentObject(localImport)
         .localImportDropTarget(localImport)
@@ -1874,6 +1876,14 @@ struct MainWindowLaunchGuard: ViewModifier {
         }
         .sheet(isPresented: $webLoginCapture.isPresented) {
           GenericWebCaptureSheet(controller: webLoginCapture)
+        }
+        .sheet(isPresented: $libraryCleanup.isPresented) {
+          LibraryCleanupSheet(
+            controller: libraryCleanup,
+            onOpenTask: { taskID in
+              historyModel.reveal(taskID: taskID)
+            }
+          )
         }
         .onReceive(NotificationCenter.default.publisher(for: .companionNoteSyncDidFinish)) { _ in
           historyModel.reload()
@@ -2053,6 +2063,12 @@ struct MainWindowLaunchGuard: ViewModifier {
                 _ = try await webCaptureIngestor.ingest(document)
               }
             }
+            libraryCleanup.configure(
+              history: history,
+              historyModel: historyModel,
+              configurationService: configurationService,
+              textProvider: (provider as? OpenAICompatibleProvider) ?? OpenAICompatibleProvider()
+            )
           }
           #if DEBUG
           if result.availability.isWriteReady {
@@ -2128,7 +2144,8 @@ struct MainWindowLaunchGuard: ViewModifier {
         localImport: localImport,
         quickCapture: quickCapture,
         liveRecording: liveRecording,
-        webLoginCapture: webLoginCapture
+        webLoginCapture: webLoginCapture,
+        libraryCleanup: libraryCleanup
       )
       AppUpdateCommands(updater: appUpdateController.updaterController.updater)
     }
@@ -2144,7 +2161,10 @@ struct MainWindowLaunchGuard: ViewModifier {
         knowledgeVault: knowledgeVaultSettings,
         updater: appUpdateController.updaterController.updater,
         companionSync: companionNoteSync,
-        historyModel: historyModel
+        historyModel: historyModel,
+        liveRecording: liveRecording,
+        webLoginCapture: webLoginCapture,
+        libraryCleanup: libraryCleanup
       )
         .background(SettingsWindowResizer())
         .appThemeEnvironment(appearanceThemeRaw, uiFontRawValue: uiFontRaw)
@@ -2352,6 +2372,7 @@ private struct LinkDigestCommands: Commands {
   @ObservedObject var quickCapture: QuickCaptureController
   @ObservedObject var liveRecording: LiveRecordingController
   @ObservedObject var webLoginCapture: GenericWebCaptureController
+  @ObservedObject var libraryCleanup: LibraryCleanupController
   /// 新建笔记的动作由承载列表的视图提供——只有它知道建完要选中哪一条。
   @FocusedValue(\.newNote) private var newNote
   @FocusedValue(\.todayNote) private var todayNote
@@ -2418,6 +2439,7 @@ private struct LinkDigestCommands: Commands {
       Button("从备忘录同步") { localImport.syncAppleNotes() }
       Button("直播录制…") { liveRecording.isPanelPresented = true }
       Button("网页登录采集…") { webLoginCapture.open() }
+      Button("重复与废页清理…") { libraryCleanup.openAndScan() }
     }
     CommandGroup(after: .textEditing) {
       Button("搜索内容") { focusHistorySearch?.run() }

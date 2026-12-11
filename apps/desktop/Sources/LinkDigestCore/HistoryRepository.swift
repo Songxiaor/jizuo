@@ -395,6 +395,8 @@ public protocol HistoryRepository: Sendable {
   func notesLinking(toTitle title: String) throws -> [NoteBacklink]
   /// 全部笔记的标题，供输入 `[[` 时补全。
   func noteTitles() throws -> [String]
+  /// 资料库查重与废页体检用的只读摘要清单（只含未删除条目）。
+  func libraryAuditRecords() throws -> [LibraryAuditRecord]
   /// 改标题。
   ///
   /// 只对用户自己写的笔记开放：抓取记录的标题是抓来的事实，改了会让它和来源
@@ -696,4 +698,5 @@ public extension HistoryRepository {
   func noteID(matchingTitle _: String) throws -> TaskID? { nil }
   func notesLinking(toTitle _: String) throws -> [NoteBacklink] { [] }
   func noteTitles() throws -> [String] { [] }
+  func libraryAuditRecords() throws -> [LibraryAuditRecord] { [] }
 }

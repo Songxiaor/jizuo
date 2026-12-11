@@ -3485,4 +3485,76 @@ extension GRDBHistoryRepository: ReadingProgressStoring {
       )
     }
   }
+
+  public func libraryAuditRecords() throws -> [LibraryAuditRecord] {
+    try database.read { db in
+      let rows = try Row.fetchAll(
+        db,
+        sql: """
+          SELECT
+            t.id,
+            t.canonical_url,
+            COALESCE(t.normalized_host, '') AS host,
+            t.created_at_ms,
+            COALESCE(t.is_favorite, 0) AS is_favorite,
+            COALESCE(cs.title, '') AS title,
+            COALESCE(cs.body_sha256, '') AS body_sha256,
+            COALESCE(cs.character_count, length(COALESCE(cs.body_text, ''))) AS character_count,
+            COALESCE(cs.completeness, '') AS completeness,
+            COALESCE(substr(cs.body_text, 1, 420), '') AS body_head,
+            EXISTS(
+              SELECT 1 FROM runs r
+              JOIN artifacts a ON a.run_id = r.id
+              WHERE r.task_id = t.id AND r.kind = 'summarize' AND r.status = 'completed'
+            ) AS has_summary,
+            EXISTS(
+              SELECT 1 FROM content_snapshots ts
+              WHERE ts.task_id = t.id AND ts.capture_method IN ('local_speech_transcription', 'online_audio_transcription', 'live_audio_transcription')
+            ) AS has_transcript,
+            EXISTS(
+              SELECT 1 FROM task_notes tn
+              WHERE tn.task_id = t.id AND trim(COALESCE(tn.body, '')) != ''
+            ) AS has_note,
+            (SELECT ma.content_sha256 FROM media_assets ma WHERE ma.task_id = t.id ORDER BY ma.created_at_ms DESC LIMIT 1) AS media_sha256,
+            EXISTS(SELECT 1 FROM media_assets ma WHERE ma.task_id = t.id) AS has_media,
+            (SELECT COUNT(*) FROM task_tags tt WHERE tt.task_id = t.id) AS tag_count
+          FROM tasks t
+          LEFT JOIN content_snapshots cs ON cs.id = (
+            SELECT cs2.id FROM content_snapshots cs2
+            WHERE cs2.task_id = t.id
+            ORDER BY cs2.sequence DESC, cs2.captured_at_ms DESC
+            LIMIT 1
+          )
+          WHERE t.deleted_at_ms IS NULL
+            AND t.canonical_url NOT LIKE 'linkdigest-draft:%'
+          ORDER BY t.created_at_ms DESC
+          """
+      )
+      return rows.compactMap { row -> LibraryAuditRecord? in
+        guard let rawID: String = row["id"], let taskID = TaskID(rawID) else { return nil }
+        let url: String = row["canonical_url"] ?? ""
+        let rawHost: String = row["host"] ?? ""
+        let resolvedHost = rawHost.isEmpty ? (URL(string: url)?.host ?? "") : rawHost
+        let mediaSHA: String? = row["media_sha256"]
+        return LibraryAuditRecord(
+          taskID: taskID,
+          canonicalURL: url,
+          host: resolvedHost,
+          title: row["title"] ?? "",
+          bodySHA256: row["body_sha256"] ?? "",
+          characterCount: row["character_count"] ?? 0,
+          completeness: row["completeness"] ?? "",
+          bodyHead: row["body_head"] ?? "",
+          createdAtMilliseconds: row["created_at_ms"] ?? 0,
+          isFavorite: (row["is_favorite"] as Int? ?? 0) != 0,
+          hasSummary: (row["has_summary"] as Int? ?? 0) != 0,
+          hasTranscript: (row["has_transcript"] as Int? ?? 0) != 0,
+          hasNote: (row["has_note"] as Int? ?? 0) != 0,
+          mediaSHA256: mediaSHA?.isEmpty == false ? mediaSHA : nil,
+          hasMedia: (row["has_media"] as Int? ?? 0) != 0,
+          tagCount: row["tag_count"] ?? 0
+        )
+      }
+    }
+  }
 }

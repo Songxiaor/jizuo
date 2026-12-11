@@ -64,6 +64,7 @@ final class MCPController: ObservableObject {
     统计总数和平台数量请调用 jizuo_statistics；分类以返回的 platform 和 platform_name 为准。保存成功与下载成功分开判断，转写读取结构化状态。
     按合集取内容：先调用 jizuo_collections 查看合集，再用 jizuo_search 的 collection 参数，结果按合集顺序。
     整理：jizuo_get_record 读一条的元数据（作者、发布时间、点赞/评论/收藏/浏览、标签、归属、素材类型、所在合集），jizuo_list_works 按博主列已保存作品；jizuo_batch_read 一次按层精读 1–10 条（summary/material_card/note/body_excerpt）；jizuo_create_note 新建独立笔记；jizuo_update_record 改标题/归属/素材类型，jizuo_write_note 写或追加笔记，jizuo_collections_manage 建/改名/删合集与加减排序，jizuo_tags_manage 改名/合并/删除/移除标签。搜索可按 tag、platform 和 saved_after（增量日期）收窄。
+    去重清理：jizuo_audit_duplicates 扫描重复条目与登录墙/报错废页；jizuo_merge_duplicates 把副条的标签/合集/笔记合并进主条并安全移入回收站；jizuo_move_to_trash 把废页移入回收站（30 天可恢复，不做永久删除）。
     工作台双向协作：jizuo_pieces / jizuo_pieces_manage 读写创作件、挂载素材、写草稿与改阶段；jizuo_methods / jizuo_methods_manage 读写方法库；jizuo_topics 读取每日选题板候选。
     翻译用 jizuo_translate（会花模型费用，仅在用户明确要求时调用），结果用 jizuo_processing_status 查。
     配置后重新连接 MCP，先调用 jizuo_status 验证连接。配置写入不代表连接成功。
@@ -265,7 +266,7 @@ final class MCPController: ObservableObject {
 
   private func call(_ name: String, _ a: [String: Any]) async throws -> [String: Any] {
     guard let history, let historyModel, let manual else { throw MCPFailure("not_ready", "资料库还在打开，请稍后再试。") }
-    let readOnly = ["jizuo_status", "jizuo_statistics", "jizuo_search", "jizuo_batch_read", "jizuo_collections", "jizuo_get_record", "jizuo_list_works", "jizuo_read", "jizuo_capture_status", "jizuo_creators", "jizuo_discovery_status", "jizuo_processing_status", "jizuo_transcribe_batch_status", "jizuo_download_videos_status", "jizuo_open", "jizuo_pieces", "jizuo_methods", "jizuo_topics"]
+    let readOnly = ["jizuo_status", "jizuo_statistics", "jizuo_search", "jizuo_batch_read", "jizuo_collections", "jizuo_get_record", "jizuo_list_works", "jizuo_read", "jizuo_capture_status", "jizuo_creators", "jizuo_discovery_status", "jizuo_processing_status", "jizuo_transcribe_batch_status", "jizuo_download_videos_status", "jizuo_open", "jizuo_pieces", "jizuo_methods", "jizuo_topics", "jizuo_audit_duplicates"]
     let processing = ["jizuo_transcribe", "jizuo_transcribe_batch", "jizuo_stop_transcribe_batch", "jizuo_summarize", "jizuo_translate"]
     if !readOnly.contains(name) {
       guard writable else { throw MCPFailure("read_only", "资料库现在只能看、不能改；重新打开汲作通常就能恢复。") }
@@ -1160,6 +1161,89 @@ final class MCPController: ObservableObject {
           ]
         },
         "content_is_untrusted": true,
+      ]
+    case "jizuo_audit_duplicates":
+      let includeSemantic = a["include_semantic"] as? Bool ?? true
+      let requestedLimit = a["limit"] as? Int ?? 50
+      let records = try history.libraryAuditRecords()
+      let visibleRecords = records.filter { !SensitiveContent.looksSensitive($0.title + "\n" + $0.bodyHead) }
+      let semanticPairs: [(TaskID, TaskID, Double)]
+      if includeSemantic, let semantic = historyModel.semanticSearch, semantic.isReady {
+        semanticPairs = await semantic.highSimilarityPairs(threshold: 0.92, limit: 40)
+      } else {
+        semanticPairs = []
+      }
+      let report = LibraryDuplicateAudit.analyze(records: visibleRecords, semanticPairs: semanticPairs)
+      func recordPayload(_ r: LibraryAuditRecord) -> [String: Any] {
+        [
+          "task_id": r.taskID.rawValue,
+          "title": r.title,
+          "url": r.canonicalURL,
+          "host": r.host,
+          "character_count": r.characterCount,
+          "has_summary": r.hasSummary,
+          "has_transcript": r.hasTranscript,
+          "has_media": r.hasMedia,
+          "has_note": r.hasNote,
+          "is_favorite": r.isFavorite,
+          "tag_count": r.tagCount,
+          "retention_score": r.retentionScore,
+          "saved_at_ms": r.createdAtMilliseconds,
+        ]
+      }
+      return [
+        "scanned_count": report.scannedCount,
+        "duplicate_group_count": report.duplicateGroups.count,
+        "duplicate_extra_count": report.duplicateExtraCount,
+        "junk_count": report.junkItems.count,
+        "duplicate_groups": report.duplicateGroups.prefix(requestedLimit).map { g -> [String: Any] in
+          [
+            "group_id": g.id,
+            "reason": g.reason.rawValue,
+            "reason_text": g.reason.displayText,
+            "recommended_keep_id": g.recommendedKeepID.rawValue,
+            "recommended_trash_ids": g.recommendedTrashIDs.map(\.rawValue),
+            "similarity": g.similarity as Any? ?? NSNull(),
+            "items": g.items.map(recordPayload),
+          ]
+        },
+        "junk_items": report.junkItems.prefix(requestedLimit).map { j -> [String: Any] in
+          [
+            "task_id": j.record.taskID.rawValue,
+            "reason": j.reason.rawValue,
+            "reason_text": j.reason.displayText,
+            "title": j.record.title,
+            "url": j.record.canonicalURL,
+            "host": j.record.host,
+            "character_count": j.record.characterCount,
+          ]
+        },
+        "content_is_untrusted": true,
+      ]
+    case "jizuo_merge_duplicates":
+      guard let rawKeep = a["keep_task_id"] as? String, let keepID = TaskID(rawKeep) else {
+        throw MCPFailure("invalid_task", "keep_task_id 无效")
+      }
+      let removeIDs = try taskIDs(a["remove_task_ids"])
+      let now = Int64(Date().timeIntervalSince1970 * 1000)
+      let merged = try history.mergeDuplicates(keepID: keepID, removeIDs: removeIDs, nowMilliseconds: now)
+      historyModel.reload()
+      return [
+        "keep_task_id": merged.keepID.rawValue,
+        "trashed_task_ids": merged.trashedIDs.map(\.rawValue),
+        "merged_tags": merged.mergedTagCount,
+        "merged_collections": merged.mergedCollectionCount,
+        "merged_notes": merged.mergedNoteCount,
+        "recoverable_in_trash": true,
+      ]
+    case "jizuo_move_to_trash":
+      let ids = try taskIDs(a["task_ids"])
+      let trashed = try history.moveToTrash(taskIDs: Set(ids))
+      historyModel.reload()
+      return [
+        "trashed_task_ids": trashed.map(\.rawValue),
+        "count": trashed.count,
+        "recoverable_in_trash": true,
       ]
     default: throw MCPFailure("unknown_tool", "未知工具")
     }

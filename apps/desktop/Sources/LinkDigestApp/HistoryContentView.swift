@@ -15,6 +15,7 @@ struct HistoryContentView: View {
   @ObservedObject var sessionMediaPlayback: SessionMediaPlaybackController
   var liveRecording: LiveRecordingController? = nil
   var webLoginCapture: GenericWebCaptureController? = nil
+  var libraryCleanup: LibraryCleanupController? = nil
   @EnvironmentObject private var localImport: LocalImportController
   @Environment(\.openSettings) private var openSettings
   @Environment(\.openWindow) private var openWindow
@@ -1768,6 +1769,28 @@ struct HistoryContentView: View {
           .padding(.top, row.scope == .trash && rows.first?.scope != .trash ? DesignTokens.Space.sm : 0)
           .help(row.help)
           .accessibilityIdentifier(row.identifier)
+        }
+        if navigationUtilitiesExpanded, let libraryCleanup {
+          Button {
+            libraryCleanup.openAndScan()
+          } label: {
+            HStack(spacing: 8) {
+              Image(systemName: "wand.and.stars")
+                .font(.system(size: DesignTokens.IconSize.sidebar))
+                .frame(width: 18, alignment: .center)
+              Text("查重清理")
+                .themedFont(.body)
+                .lineLimit(1)
+              Spacer(minLength: 0)
+            }
+            .foregroundStyle(theme.secondaryText)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .help("扫描重复抓取的条目和登录墙废页，安全合并并移入回收站")
+          .accessibilityIdentifier("history-navigation-library-cleanup")
         }
       } header: {
         navigationSectionHeader("实用工具", expanded: $navigationUtilitiesExpanded)
@@ -4163,6 +4186,18 @@ struct HistoryContentView: View {
           .disabled(!manualLink.canOpen)
           .accessibilityIdentifier("manual-link-clipboard")
       }
+      if let webLoginCapture {
+        Button {
+          webLoginCapture.open()
+        } label: {
+          Label("需要登录的网页？用内置窗口登录采集", systemImage: "macwindow.badge.plus")
+        }
+        .buttonStyle(.borderless)
+        .themedFont(.subheadline)
+        .foregroundStyle(theme.accent)
+        .padding(.top, 14)
+        .accessibilityIdentifier("empty-state-web-login-capture")
+      }
     }.frame(maxWidth: .infinity, maxHeight: .infinity)
   }
 
@@ -4207,22 +4242,37 @@ struct HistoryContentView: View {
       ) {
         manualLink.open()
       }
-      onboardingStep(
-        number: 2,
-        title: "配置一个模型",
-        completed: providerSettings.hasConfiguredAPIKey,
-        actionTitle: "去配置"
-      ) {
-        SettingsNavigationRequest.request("service")
-        openSettings()
+      // 第 ② 步支持「配置内置模型」或「开启 AI 助手（MCP，免费不用填 Key）」二选一。
+      HStack(spacing: 12) {
+        let aiReady = providerSettings.hasConfiguredAPIKey || MCPController.shared.enabled
+        Image(systemName: aiReady ? "checkmark.circle.fill" : "2.circle")
+          .foregroundStyle(aiReady ? theme.success : theme.secondaryText)
+          .font(.title3)
+        Text("配置模型，或开启 AI 助手（免费免填 Key）").themedFont(.callout, weight: .medium)
+        Spacer()
+        if !aiReady {
+          Button("开 AI 助手") {
+            SettingsNavigationRequest.request("mcp")
+            openSettings()
+          }
+          .buttonStyle(.borderless)
+          .accessibilityIdentifier("first-capture-open-mcp")
+          Button("配模型") {
+            SettingsNavigationRequest.request("service")
+            openSettings()
+          }
+          .buttonStyle(.borderless)
+          .accessibilityIdentifier("first-capture-open-service")
+        }
       }
-      // 第 ③ 步的按钮名固定写「生成总结」（2026-10-01 走查：原来没链接时写「先添加链接」
-      // 像报错）。前两步没做完就灰掉，悬停说明原因；做完了点它打开第一条未总结的内容，
-      // 详情顶上的「完成首次设置」条里就是同一个「生成总结」。
+      // 第 ③ 步：如果只开了 MCP 没配模型 Key，收进第一条后即算就绪；配了模型则引导生成第一份总结。
       onboardingStep(
         number: 3,
-        title: "生成第一份总结",
-        completed: model.rows.contains { $0.hasSummary == true },
+        title: (MCPController.shared.enabled && !providerSettings.hasConfiguredAPIKey)
+          ? "外部 AI 已可调取知识库（无需配 Key）"
+          : "生成第一份总结",
+        completed: model.rows.contains { $0.hasSummary == true }
+          || (!model.rows.isEmpty && MCPController.shared.enabled && !providerSettings.hasConfiguredAPIKey),
         actionTitle: "生成总结",
         isEnabled: firstSummaryPrerequisitesMet,
         disabledHelp: "先完成前两步：添加链接、配置模型"
@@ -4231,9 +4281,18 @@ struct HistoryContentView: View {
           model.selectedTaskIDs = [row.taskID]
         }
       }
-      // 新用户面对空库只看得到空壳（2026-10-01 走查）：给一个只读示例，看保存后长什么样。
-      // 示例内容内置在 App 里，不写入资料库。
-      HStack {
+      HStack(spacing: 12) {
+        if let webLoginCapture {
+          Button {
+            webLoginCapture.open()
+          } label: {
+            Label("登录采集私域网页", systemImage: "macwindow.badge.plus")
+          }
+          .buttonStyle(.borderless)
+          .themedFont(.caption)
+          .foregroundStyle(theme.accent)
+          .accessibilityIdentifier("first-capture-web-login")
+        }
         Spacer()
         Button {
           isSamplePreviewPresented = true
@@ -4245,20 +4304,11 @@ struct HistoryContentView: View {
         .accessibilityIdentifier("first-capture-sample")
       }
       Divider()
-      HStack(spacing: 10) {
-        Image(systemName: hasInstalledBrowserSupport ? "checkmark.circle.fill" : "puzzlepiece.extension")
-          .foregroundStyle(hasInstalledBrowserSupport ? theme.success : theme.secondaryText)
-        Text(hasInstalledBrowserSupport ? "浏览器扩展已安装" : "浏览器扩展可稍后安装，用来保存登录后才能看到的页面。")
-          .themedFont(.caption)
+      VStack(alignment: .leading, spacing: 6) {
+        onboardingReadinessStrip
+        Text("浏览器扩展可稍后安装，点击上方状态项可直达对应设置。")
+          .themedFont(.caption2)
           .foregroundStyle(.secondary)
-        Spacer()
-        if !hasInstalledBrowserSupport {
-          Button("去安装") {
-            SettingsNavigationRequest.request("browserSupport")
-            openSettings()
-          }
-          .buttonStyle(.borderless)
-        }
       }
     }
     .padding(18)
@@ -4315,6 +4365,38 @@ struct HistoryContentView: View {
 
   private var firstSummaryPrerequisitesMet: Bool {
     !model.rows.isEmpty && providerSettings.hasConfiguredAPIKey
+  }
+
+  /// 首次引导底部的极简环境体检条：扩展 / AI 助手 / 按意思搜 / 录制组件一键直达。
+  private var onboardingReadinessStrip: some View {
+    let semanticReady = model.semanticSearch?.isReady == true
+    let ffmpegReady = FFmpegLocator.locate() != nil
+    return HStack(spacing: 12) {
+      readinessChip(title: "浏览器扩展", ready: hasInstalledBrowserSupport, tab: "browserSupport")
+      readinessChip(title: "AI 助手", ready: MCPController.shared.enabled, tab: "mcp")
+      readinessChip(title: "按意思搜", ready: semanticReady, tab: "semanticSearch")
+      readinessChip(title: "录制组件", ready: ffmpegReady, tab: "mediaStorage")
+      Spacer(minLength: 0)
+    }
+    .accessibilityIdentifier("first-capture-readiness-strip")
+  }
+
+  private func readinessChip(title: String, ready: Bool, tab: String) -> some View {
+    Button {
+      SettingsNavigationRequest.request(tab)
+      openSettings()
+    } label: {
+      HStack(spacing: 4) {
+        Circle()
+          .fill(ready ? theme.success : theme.secondaryText.opacity(0.45))
+          .frame(width: 6, height: 6)
+        Text(title)
+          .themedFont(.caption)
+          .foregroundStyle(ready ? theme.primaryText : theme.secondaryText)
+      }
+    }
+    .buttonStyle(.plain)
+    .help(ready ? "\(title)已就绪，点击查看设置" : "\(title)未开启或未安装，点击前往设置")
   }
 
   private func onboardingStep(

@@ -10,6 +10,7 @@ import SwiftUI
 struct MCPSettingsView: View {
   @Environment(\.appTheme) private var theme
   @ObservedObject var model: MCPController
+  var onOpenSemanticSearch: (() -> Void)? = nil
   /// 复制失败的提示（成功只让按钮临时亮「已复制」）。几秒后自己收掉。
   @State private var copyNotice = ""
   /// 刚复制成功的那个按钮；1.5 秒后恢复。设置窗口里没有主窗口那颗全局药丸，所以反馈放在按钮上。
@@ -41,7 +42,7 @@ struct MCPSettingsView: View {
         }
         SettingsRow(
           title: "收集整理",
-          caption: "存作品、下视频、加标签和收藏"
+          caption: "存作品、建笔记、整理标签与合并清理重复"
         ) {
           Toggle("", isOn: $model.allowsChanges)
             .toggleStyle(.switch)
@@ -65,7 +66,7 @@ struct MCPSettingsView: View {
       SettingsCard(
         title: "连接助手",
         summary: "复制说明发给助手，照着连",
-        details: "适用于能连本机服务的助手；只能填网址的云端助手连不上。汲作挪了位置要重新复制一次说明。\n能做：搜索和读取内容、保存链接，抖音、小红书、X、哔哩哔哩博主作品的发现与保存，本机转写、总结、标签、收藏和打开记录。博主一次处理一位。",
+        details: "适用于能连本机服务的助手；只能填网址的云端助手连不上。汲作挪了位置要重新复制一次说明。\n能做：搜索、增量拉取和批量精读内容，新建独立笔记、写批注，保存链接与博主作品，扫描并安全合并重复/废页进回收站，以及本机转写、总结、翻译、标签和合集整理。",
         summaryPlacement: .aboveControl,
         controlWidth: .full,
         control: {
@@ -122,6 +123,22 @@ struct MCPSettingsView: View {
             .lineLimit(1)
             .accessibilityIdentifier("mcp-last-call")
         }
+      }
+
+      if let onOpenSemanticSearch {
+        SettingsCard(
+          title: "语义搜索增强",
+          summary: "开启「按意思搜」后，AI 助手搜索会自动带出意思相近的内容",
+          details: "本机免费运行，不外发内容；同时支持跨平台查重识别高度相似的搬运内容。",
+          summaryPlacement: .aboveControl,
+          controlWidth: .full,
+          control: { EmptyView() },
+          titleAccessory: {
+            Button("去开启", action: onOpenSemanticSearch)
+              .buttonStyle(.appNormal)
+              .accessibilityIdentifier("mcp-open-semantic-search")
+          }
+        )
       }
     }
   }

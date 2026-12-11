@@ -208,6 +208,9 @@ struct ProviderSettingsView: View {
   @Bindable var companionSync: CompanionNoteSyncCoordinator
   /// 「把已有外文标题译成中文」要读历史库；没传时不显示这一项。
   var historyModel: HistoryViewModel? = nil
+  var liveRecording: LiveRecordingController? = nil
+  var webLoginCapture: GenericWebCaptureController? = nil
+  var libraryCleanup: LibraryCleanupController? = nil
   @State private var isTitleBackfillConfirmationPresented = false
   @State private var apiKeyInput = ""
   @State private var selectedTab: SettingsTab = .generation
@@ -515,7 +518,11 @@ struct ProviderSettingsView: View {
       // 类型一次解完，哪怕只看一页；现在只解正在看的那一页。
       Group {
         switch selectedTab.destination.page {
-        case .mcp: MCPSettingsView(model: MCPController.shared).typeErased()
+        case .mcp:
+          MCPSettingsView(
+            model: MCPController.shared,
+            onOpenSemanticSearch: { navigate(to: .semanticSearch) }
+          ).typeErased()
         case .service: serviceTab.typeErased()
         case .generation: overviewTab.typeErased()
         case .capture: captureTab.typeErased()
@@ -2601,7 +2608,8 @@ struct ProviderSettingsView: View {
       }
       SettingsEmbeddedSection(anchor: SettingsTab.siteLogin.rawValue) {
         SiteLoginSettingsView(mediaStorage: mediaStorage, browserSupport: browserSupport,
-                              openBrowserSupport: { navigate(to: .browserSupport) })
+                              openBrowserSupport: { navigate(to: .browserSupport) },
+                              webLoginCapture: webLoginCapture)
       }
       SettingsEmbeddedSection(anchor: SettingsTab.comments.rawValue) {
         commentsTab
@@ -2620,7 +2628,7 @@ struct ProviderSettingsView: View {
       }
       preferencesStatusNotice
       SettingsEmbeddedSection(anchor: SettingsTab.mediaStorage.rawValue) {
-        MediaStorageSettingsView(model: mediaStorage)
+        MediaStorageSettingsView(model: mediaStorage, liveRecording: liveRecording)
       }
     }
   }
@@ -2707,6 +2715,21 @@ struct ProviderSettingsView: View {
   private var dataTab: some View {
     SettingsPlainPage {
       pageHeader(for: .dataBackup, caption: "把全部资料存成一个文件，随时能换回旧的")
+      if let libraryCleanup {
+        SettingsCard(
+          title: "重复与废页清理",
+          summary: "扫描重复链接、同文件视频、同来源同名条目与抓废的登录页",
+          details: "支持一键合并标签/合集/笔记并把副条安全移入回收站（30 天内随时可恢复），也可以让内置 AI 先复核疑似重复组。",
+          summaryPlacement: .aboveControl,
+          controlWidth: .full,
+          control: { EmptyView() },
+          titleAccessory: {
+            Button("扫描并清理…") { libraryCleanup.openAndScan() }
+              .buttonStyle(.appNormal)
+              .accessibilityIdentifier("settings-open-library-cleanup")
+          }
+        )
+      }
       SettingsEmbeddedSection(anchor: SettingsTab.dataBackup.rawValue, showsHeader: false) {
         DataBackupSettingsView()
       }
