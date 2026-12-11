@@ -1285,6 +1285,7 @@ struct MainWindowLaunchGuard: ViewModifier {
   @StateObject private var liveRecording: LiveRecordingController
   @StateObject private var webLoginCapture = GenericWebCaptureController()
   @StateObject private var libraryCleanup = LibraryCleanupController()
+  @StateObject private var localTranscriptionModels: LocalTranscriptionModelController
   @StateObject private var quickCapture = QuickCaptureController()
   @State private var didBootstrap = false
   /// 注入 `\.appTheme` 用。视图各自读 AppStorage 会重复三行样板，
@@ -1484,6 +1485,23 @@ struct MainWindowLaunchGuard: ViewModifier {
       resources: manualResourceFetcher,
       cookieHeader: { await SiteSessionController.xiaohongshu.cookieHeader() }
     )
+    // 本机离线语音转写路由器：默认 Mac 自带听写，用户可在设置页按需下载 Cohere Transcribe 2 Nano / Full。
+    let localTranscriptionEngineStore = LocalTranscriptionEngineStore()
+    let cohereModelManager = CohereLocalModelManager(
+      modelsDirectory: CohereLocalModelManager.defaultModelsDirectory(applicationSupportRoot: cacheRoot)
+    )
+    let cohereVideoTranscriber = CohereLocalVideoTranscriber(modelManager: cohereModelManager)
+    let localVideoTranscriber = LocalVideoTranscriberRouter(
+      apple: AppleSpeechVideoTranscriber(),
+      cohere: cohereVideoTranscriber,
+      engineStore: localTranscriptionEngineStore
+    )
+    _localTranscriptionModels = StateObject(
+      wrappedValue: LocalTranscriptionModelController(
+        engineStore: localTranscriptionEngineStore,
+        transcriber: cohereVideoTranscriber
+      )
+    )
     // Douyin is registered first so short links never fall into the generic HTML path.
     let historyModel = HistoryViewModel(
       imageCache: imageCache,
@@ -1492,7 +1510,7 @@ struct MainWindowLaunchGuard: ViewModifier {
       mediaDownloader: mediaDownloader,
       faviconCache: faviconCache,
       faviconResources: manualResourceFetcher,
-      videoTranscriber: AppleSpeechVideoTranscriber(),
+      videoTranscriber: localVideoTranscriber,
       subtitleReader: AppleVisionVideoSubtitleReader(),
       imageTextRecognizer: AppleVisionTextRecognizer(),
       // Router 按服务地址在「阶跃流式 SSE」和「通用 /audio/transcriptions」之间选，
@@ -2164,7 +2182,8 @@ struct MainWindowLaunchGuard: ViewModifier {
         historyModel: historyModel,
         liveRecording: liveRecording,
         webLoginCapture: webLoginCapture,
-        libraryCleanup: libraryCleanup
+        libraryCleanup: libraryCleanup,
+        localTranscriptionModels: localTranscriptionModels
       )
         .background(SettingsWindowResizer())
         .appThemeEnvironment(appearanceThemeRaw, uiFontRawValue: uiFontRaw)

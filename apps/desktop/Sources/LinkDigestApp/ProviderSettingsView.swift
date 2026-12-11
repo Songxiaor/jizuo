@@ -211,6 +211,7 @@ struct ProviderSettingsView: View {
   var liveRecording: LiveRecordingController? = nil
   var webLoginCapture: GenericWebCaptureController? = nil
   var libraryCleanup: LibraryCleanupController? = nil
+  var localTranscriptionModels: LocalTranscriptionModelController? = nil
   @State private var isTitleBackfillConfirmationPresented = false
   @State private var apiKeyInput = ""
   @State private var selectedTab: SettingsTab = .generation
@@ -885,15 +886,11 @@ struct ProviderSettingsView: View {
   }
 
   @ViewBuilder private var localTranscriptionRow: some View {
-  // 本地转写固定是 Apple 听写。原来这里也能选在线模型，和下面「在线备用转写」
-  // 管的是同一个设置，两行互相覆盖；在线模型只在下面那一行选。
-  // 只读行：「本机离线、不需要配置」挪到左边常显说明里，右边只剩一个值，
-  // 不再是右侧叠两行灰字（2026-09-25 对照 Tolaria：一行一个控件/值）。
   assignmentRow(
     title: UISettingsPresentation.localTranscriptionTitle,
     caption: "视频转文字，本机离线，不联网、不花钱。"
   ) {
-    Text("Mac 自带的语音识别")
+    Text(localTranscriptionModels?.selectedEngine.displayName ?? LocalTranscriptionEngine.appleSpeech.displayName)
       .themedFont(.body)
       .foregroundStyle(.secondary)
       .lineLimit(1)
@@ -2624,6 +2621,9 @@ struct ProviderSettingsView: View {
         localTranscriptionRow
         onlineTranscriptionRow
         imageRecognitionRow
+      }
+      if let localTranscriptionModels {
+        LocalTranscriptionModelCard(controller: localTranscriptionModels)
       }
       preferencesStatusNotice
       SettingsEmbeddedSection(anchor: SettingsTab.mediaStorage.rawValue) {
