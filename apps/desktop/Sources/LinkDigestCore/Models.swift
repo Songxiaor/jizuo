@@ -558,6 +558,16 @@ public enum NativeResponse: Codable, Sendable, Equatable {
       return false
     }
   }
+
+  /// 任意一次非报错的扩展通信成功（含点开扩展弹窗查状态/读偏好/存内容/发起录制）。
+  /// 用来证明浏览器里确实加载了汲作扩展且双向通信通畅，与 `isSuccessfulBrowserDelivery` 独立，
+  /// 不把「点开弹窗」冒充成「收到了内容」。
+  public var isSuccessfulBrowserContact: Bool {
+    switch self {
+    case .error: false
+    default: true
+    }
+  }
 }
 
 public enum CaptureValidationError: String, Error, Codable, Sendable { case PROTOCOL_VERSION_UNSUPPORTED, CAPTURE_URL_UNSUPPORTED, CAPTURE_COUNT_MISMATCH, CAPTURE_CONTENT_EMPTY, CAPTURE_PAYLOAD_TOO_LARGE, CAPTURE_SCHEMA_INVALID }

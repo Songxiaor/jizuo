@@ -143,4 +143,40 @@ final class BrowserDeliveryLogTests: XCTestCase {
     XCTAssertNil(BrowserSupportBrowser.identify(executablePath: "/usr/bin/curl"))
     XCTAssertNil(BrowserSupportBrowser.identify(executablePath: ""))
   }
+
+  func testContactLogIsTrackedIndependentlyFromDeliveryLog() throws {
+    try withRoot { root in
+      let log = BrowserDeliveryLog(root: root)
+      let when = Date(timeIntervalSince1970: 1_785_100_000)
+      log.recordContact(.aside, at: when)
+
+      XCTAssertNil(log.lastDelivery(for: .aside), "仅握手通信不能冒充成收到过内容")
+      let contact = try XCTUnwrap(log.lastContact(for: .aside))
+      XCTAssertEqual(contact.timeIntervalSince1970, when.timeIntervalSince1970, accuracy: 1)
+      XCTAssertEqual(Set(log.allContacts().keys), [.aside])
+
+      let pageStatus = NativeResponse.pageStatus(
+        version: 1,
+        requestId: "req-1",
+        status: .notFound
+      )
+      XCTAssertTrue(pageStatus.isSuccessfulBrowserContact)
+      XCTAssertFalse(pageStatus.isSuccessfulBrowserDelivery)
+
+      let failed = NativeResponse.error(
+        AppError(
+          version: 1,
+          requestId: "req-2",
+          createdAt: "2026-12-11T09:00:00Z",
+          category: "network",
+          code: "APP_UNAVAILABLE",
+          retryable: true,
+          action: "open_app",
+          safeDetail: nil
+        )
+      )
+      XCTAssertFalse(failed.isSuccessfulBrowserContact)
+      XCTAssertFalse(failed.isSuccessfulBrowserDelivery)
+    }
+  }
 }

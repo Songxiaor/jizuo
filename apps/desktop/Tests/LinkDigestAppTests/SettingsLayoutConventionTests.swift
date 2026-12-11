@@ -277,7 +277,6 @@ final class SettingsLayoutConventionTests: XCTestCase {
     let minimum = [
       "MediaStorageSettingsView": 1,  // 删除这 N 个文件（「改回汲作的文件夹」不是危险动作，2026-10-01）
       "ProviderSettingsView": 2,      // 清除授权记录、重置为默认提示词
-      "BrowserSupportSettingsView": 1,  // 断开
       "KnowledgeVaultSettingsView": 1,  // 清除知识库文件夹
     ]
     for (page, count) in minimum {
@@ -286,6 +285,11 @@ final class SettingsLayoutConventionTests: XCTestCase {
         occurrences(of: ".appDestructive(", in: text), count,
         "\(page) 的删除/清除/重置按钮没有全部走危险色")
     }
+    // 浏览器行的「断开」在正常连接态改用克制的次要按钮（避免绿/红冲突抢主视觉），
+    // 危险红字保留在二次确认弹窗的 Button("断开", role: .destructive) 里。
+    XCTAssertTrue(
+      try source("BrowserSupportSettingsView").contains("Button(\"断开\", role: .destructive)"),
+      "断开浏览器连接的二次确认按钮必须保留 destructive 危险语义")
     XCTAssertTrue(
       try source("AppButtonStyles").contains("case destructive"),
       "危险动作要有自己的按钮层级，不能各页各写一个红色")

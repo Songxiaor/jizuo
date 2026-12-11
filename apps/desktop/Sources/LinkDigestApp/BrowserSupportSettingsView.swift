@@ -288,28 +288,39 @@ struct BrowserSupportSettingsView: View {
     }
   }
 
-  /// 每个浏览器一行：状态点 + 名字 + 一句状态，只有需要动作的浏览器才带按钮。
+  /// 每个浏览器一行：状态点 + 名字 + 明确连接状态胶囊 + 事实副文案，右侧放操作按钮。
   ///
-  /// 多行时必须长得一样。原来状态词紧跟在浏览器名后面，而名字长度不同，状态列的起点就
-  /// 参差不齐；再加上一行一种文字颜色（绿 / 灰 / 橙），看上去像几种不同的东西。
-  ///
-  /// 现在：名字和状态各占一列对齐（`GridRow`），文字一律次要灰，颜色只留给「要你动手」
-  /// 那一种——需要动作的行才是橙色图标 + 橙色文字 + 按钮，其余全部安静。
+  /// 把「通道状态」和「扩展活跃实绩」分成主次两层：
+  /// - 通道已通且扩展有过通信/送达：绿色实心勾 + 绿色「已连接」胶囊 + 最近时间
+  /// - 通道已通但扩展从未握手：绿色空心勾 + 「通道已连」胶囊 + 提示点一次扩展验证
+  /// - 未连接 / 需重连：灰/橙明确状态 + 右侧「连接 / 重新连接」
+  /// 右侧「断开」在正常态保持克制次要风格，真正危险红字放在二次确认框中，避免把主视觉抢走。
   @ViewBuilder private func browserStatusRow(_ browser: BrowserSupportBrowser) -> some View {
     let status = model.status(for: browser)
-    let display = rowStatus(status.state, model.lastDelivery(for: browser))
+    let display = Self.rowDisplay(
+      state: status.state,
+      lastDelivery: model.lastDelivery(for: browser),
+      lastContact: model.lastContact(for: browser)
+    )
     GridRow {
       Image(systemName: display.symbol)
-        .foregroundStyle(display.needsAction ? appTheme.warning : Color.secondary)
+        .foregroundStyle(iconColor(for: display.tone))
         .motionSymbolReplace(reduceMotion: reduceMotion)
         .animation(statusAnimation, value: display.symbol)
         .frame(width: 18)
       Text(browser.displayName)
+        .themedFont(.subheadline, weight: .medium)
         .gridColumnAlignment(.leading)
-      Text(display.text)
-        .themedFont(.subheadline)
-        .foregroundStyle(display.needsAction ? appTheme.warning : Color.secondary)
-        .gridColumnAlignment(.leading)
+      HStack(spacing: 8) {
+        statusBadge(display.badge, tone: display.tone)
+        if let detail = display.detail {
+          Text(detail)
+            .themedFont(.caption)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+        }
+      }
+      .gridColumnAlignment(.leading)
       HStack(spacing: 8) {
         Spacer(minLength: 12)
         browserAction(browser, state: status.state)
@@ -366,12 +377,55 @@ struct BrowserSupportSettingsView: View {
     _ browser: BrowserSupportBrowser, state: BrowserSupportInstallState
   ) -> some View {
     if model.canInstall(browser) || (model.canRepair(browser) && needsConnectionAction(state)) {
-      Button("连接") { Task { await model.requestInstall(browser) } }
-        .buttonStyle(.appNormal)
+      Button(needsConnectionAction(state) ? "重新连接" : "连接") {
+        Task { await model.requestInstall(browser) }
+      }
+      .buttonStyle(.appNormal)
     } else if model.canUninstall(browser) {
+      // 正常已连接行里「断开」做成克制次要按钮，不拿大红字抢主状态视觉；
+      // 点击后在 confirmationDialog 里用 role: .destructive 明确红字二次确认。
       Button("断开") { pendingDisconnect = browser }
-        .buttonStyle(.appDestructive(appTheme.danger))
+        .buttonStyle(.appNormal)
         .accessibilityIdentifier("browser-support-disconnect-\(browser.id)")
+    }
+  }
+
+  private func iconColor(for tone: BrowserSupportRowDisplay.Tone) -> Color {
+    switch tone {
+    case .connected, .ready: appTheme.success
+    case .warning: appTheme.warning
+    case .neutral: .secondary
+    }
+  }
+
+  @ViewBuilder private func statusBadge(_ text: String, tone: BrowserSupportRowDisplay.Tone) -> some View {
+    switch tone {
+    case .connected:
+      Text(text)
+        .themedFont(.caption, weight: .semibold)
+        .foregroundStyle(appTheme.success)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 2)
+        .background(appTheme.success.opacity(0.14), in: Capsule())
+    case .ready:
+      Text(text)
+        .themedFont(.caption, weight: .medium)
+        .foregroundStyle(appTheme.success)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 2)
+        .background(appTheme.success.opacity(0.08), in: Capsule())
+        .overlay(Capsule().stroke(appTheme.success.opacity(0.32), lineWidth: 1))
+    case .warning:
+      Text(text)
+        .themedFont(.caption, weight: .medium)
+        .foregroundStyle(appTheme.warning)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 2)
+        .background(appTheme.warning.opacity(0.14), in: Capsule())
+    case .neutral:
+      Text(text)
+        .themedFont(.subheadline)
+        .foregroundStyle(.secondary)
     }
   }
 
@@ -398,31 +452,60 @@ struct BrowserSupportSettingsView: View {
     }
   }
 
-  /// 通道通没通、这个浏览器在不在用，是两件独立的事，但一行只能显示一句话，所以按
-  /// 「先挡路的先说」合并：通道有问题时先说通道——那时候扩展装了也没用；通道没问题，
-  /// 才轮到「到底在不在用」。
-  ///
-  /// 后半句报的是**既成事实**（最近一次同步是什么时候），不是状态推断。原来那句
-  /// 「已配置」只说明 manifest 装好了——那由 App 自己写，浏览器里根本没有这个扩展、
-  /// 或者刚被删掉，它都不会变，于是一直显示成配置完成。
-  ///
-  /// 也不去读浏览器档案判断扩展在不在：macOS 不许 App 读其它 App 的数据目录，正常
-  /// 启动的 App 拿到的是 `EPERM`，而且不弹授权框。既成事实不需要任何权限。
-  /// - Note: `needsAction` 是这一行唯一的强调开关。三行以前各带一种颜色（绿 / 灰 /
-  ///   橙），读起来像三种不同的东西；颜色只该回答一个问题——「这一行要不要我动手」。
-  private func rowStatus(
-    _ state: BrowserSupportInstallState,
-    _ lastDelivery: Date?
-  ) -> (symbol: String, text: String, needsAction: Bool) {
+  struct BrowserSupportRowDisplay: Equatable {
+    enum Tone: Equatable {
+      case connected
+      case ready
+      case neutral
+      case warning
+    }
+    let symbol: String
+    let badge: String
+    let detail: String?
+    let tone: Tone
+  }
+
+  /// 通道状态与扩展活跃实绩分开表达（既诚实又直观）：
+  /// - 通道正常 + 收到过内容：实心绿勾 +「已连接」+「最近一次收到内容 ...」
+  /// - 通道正常 + 扩展已握手连通但尚未存内容：实心绿勾 +「已连接」+「扩展已连通 ... · 还没收到过内容」
+  /// - 通道正常 + 尚未握手：空心绿勾 +「通道已连」+「还没收到过内容 · 点一次扩展即可验证」
+  /// - 通道未连 / 失效：直接报清晰状态，不误导。
+  static func rowDisplay(
+    state: BrowserSupportInstallState,
+    lastDelivery: Date?,
+    lastContact: Date?
+  ) -> BrowserSupportRowDisplay {
     guard isChannelHealthy(state) else {
-      // 「未检测到」是「你没装这个浏览器」，没什么可做的，不该跟着一起变橙。
-      return (statusSymbol(state), statusText(state), state != .unavailable)
+      let tone: BrowserSupportRowDisplay.Tone = (state == .unavailable || state == .notInstalled) ? .neutral : .warning
+      return .init(
+        symbol: statusSymbol(state),
+        badge: statusText(state),
+        detail: nil,
+        tone: tone
+      )
     }
-    guard let lastDelivery else {
-      // 没收到过不等于没装——可能只是还没用过，所以不报警。
-      return ("circle", "还没收到过内容", false)
+    if let lastDelivery {
+      return .init(
+        symbol: "checkmark.circle.fill",
+        badge: "已连接",
+        detail: "最近一次收到内容 \(deliveryFormat(lastDelivery))",
+        tone: .connected
+      )
     }
-    return ("checkmark.circle", "最近一次收到内容 \(Self.deliveryFormat(lastDelivery))", false)
+    if let lastContact {
+      return .init(
+        symbol: "checkmark.circle.fill",
+        badge: "已连接",
+        detail: "扩展已连通 \(deliveryFormat(lastContact)) · 还没收到过内容",
+        tone: .connected
+      )
+    }
+    return .init(
+      symbol: "checkmark.circle",
+      badge: "通道已连",
+      detail: "还没收到过内容 · 点一次扩展即可验证",
+      tone: .ready
+    )
   }
 
   /// 当天只显示时间，跨天补上日期——「最近一次收到内容 14:03」在第二天会读成刚刚收到过。
@@ -433,13 +516,17 @@ struct BrowserSupportSettingsView: View {
   }
 
   private func isChannelHealthy(_ state: BrowserSupportInstallState) -> Bool {
+    Self.isChannelHealthy(state)
+  }
+
+  private static func isChannelHealthy(_ state: BrowserSupportInstallState) -> Bool {
     switch state {
     case .installed, .installedAppUpdated, .currentAppUnverified: true
     default: false
     }
   }
 
-  private func statusSymbol(_ state: BrowserSupportInstallState) -> String {
+  private static func statusSymbol(_ state: BrowserSupportInstallState) -> String {
     switch state {
     case .installed, .installedAppUpdated, .currentAppUnverified: "checkmark.circle.fill"
     case .notInstalled, .unavailable: "minus.circle"
@@ -448,17 +535,12 @@ struct BrowserSupportSettingsView: View {
     }
   }
 
-  private func statusText(_ state: BrowserSupportInstallState) -> String {
+  private static func statusText(_ state: BrowserSupportInstallState) -> String {
     switch state {
     case .unavailable: "未检测到"
     case .notInstalled: "未连接"
-    // 「已配置」只表示 Native Messaging 通道就位，不代表扩展已加载在跑，
-    // 所以不用「就绪」这种暗示「已经在用了」的词。
-    case .installed, .installedAppUpdated, .currentAppUnverified: "已配置"
-    case .drifted, .unknownManifest: "需连接"
-    // 这两条以前是「安装记录无效」「缺少安装工件」——说的是内部状态，用户既看不懂
-    // 也不知道该干什么。改成人话，并由 `unresolvedStateAdvice` 在下一行补上原因和
-    // 一个真能点的按钮。
+    case .installed, .installedAppUpdated, .currentAppUnverified: "通道已连"
+    case .drifted, .unknownManifest: "需重连"
     case .invalidReceipt: "连接文件不是汲作装的"
     case .unavailableArtifact: "这一版没带连接文件"
     }

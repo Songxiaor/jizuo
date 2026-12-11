@@ -84,15 +84,20 @@ func callingBrowser() -> BrowserSupportBrowser? {
   return BrowserSupportBrowser.identify(executablePath: path)
 }
 
-/// 只在内容真的进了 App 之后才记。记「试过」没有意义——这一行要陈述的是既成事实。
+/// 记录浏览器的有效通信与送达事实（送达与握手分开落盘，互不混淆）。
 ///
-/// 主页候选 ACK（`profileCandidatesPresented`）也算送达：App 已收下待展示的候选，
-/// 设置页据此显示「最近一次由该浏览器送到」，而不是虚构在线。浏览器身份仍只来自
-/// 父进程路径（`callingBrowser()` → `BrowserSupportBrowser.identify`）。
-func recordDeliveryIfSucceeded(_ response: NativeResponse) {
-  guard response.isSuccessfulBrowserDelivery else { return }
+/// - 只要扩展与原生通道成功完成一次非报错交互（含打开弹窗查询状态/偏好），记为连通实绩；
+/// - 只有内容/候选/录制真正被 App 受理，才记为送达时间。
+func recordBrowserActivity(_ response: NativeResponse) {
+  guard response.isSuccessfulBrowserContact || response.isSuccessfulBrowserDelivery else { return }
   guard let browser = callingBrowser() else { return }
-  BrowserDeliveryLog.standard().record(browser)
+  let log = BrowserDeliveryLog.standard()
+  if response.isSuccessfulBrowserContact {
+    log.recordContact(browser)
+  }
+  if response.isSuccessfulBrowserDelivery {
+    log.record(browser)
+  }
 }
 
 /// Hot path: one send. Cold path: open co-located App, then retry send until budget ends.
@@ -205,6 +210,7 @@ do {
         autoSaveComments: store.autoSaveComments,
         autoSteps: store.autoSteps
       )
+      recordBrowserActivity(result)
       try ChromiumFramer.writeFrame(try JSONEncoder().encode(result), to: .standardOutput)
       exit(0)
     }
@@ -225,6 +231,7 @@ do {
     if let outcome = try BrowserCaptureJobOutcomeRequest.decode(body) {
       writeDebugLog("browser_capture_outcome job=\(outcome.jobID) reason=\(outcome.reason.rawValue)")
       let result = deliverToApp(body, requestId: outcome.requestId)
+      recordBrowserActivity(result)
       try ChromiumFramer.writeFrame(try JSONEncoder().encode(result), to: .standardOutput)
       exit(0)
     }
@@ -244,6 +251,7 @@ do {
     if let request = try BrowserCaptureJobRequest.decode(body) {
       writeDebugLog("browser_capture_job requestId=\(request.requestId) urls=\(request.urls.count)")
       let result = deliverToRunningApp(body, requestId: request.requestId)
+      recordBrowserActivity(result)
       try ChromiumFramer.writeFrame(try JSONEncoder().encode(result), to: .standardOutput)
       exit(0)
     }
@@ -261,6 +269,7 @@ do {
     if let status = try PageStatusRequest.decode(body) {
       writeDebugLog("page_status requestId=\(status.requestId)")
       let result = deliverToRunningApp(body, requestId: status.requestId)
+      recordBrowserActivity(result)
       try ChromiumFramer.writeFrame(try JSONEncoder().encode(result), to: .standardOutput)
       exit(0)
     }
@@ -290,6 +299,7 @@ do {
           supportedVersions: OpenAppRequest.supportedVersions
         )
         : errorResponse("APP_UNAVAILABLE", requestId: openApp.requestId)
+      recordBrowserActivity(result)
       try ChromiumFramer.writeFrame(try JSONEncoder().encode(result), to: .standardOutput)
       exit(0)
     }
@@ -313,14 +323,14 @@ do {
     if let lookup = try XBookmarksLookupRequest.decode(body) {
       writeDebugLog("bookmarks_lookup ids=\(lookup.tweetIDs.count)")
       let result = deliverToApp(body, requestId: lookup.requestId)
-      recordDeliveryIfSucceeded(result)
+      recordBrowserActivity(result)
       try ChromiumFramer.writeFrame(try JSONEncoder().encode(result), to: .standardOutput)
       exit(0)
     }
     if let bookmarks = try XBookmarksSyncRequest.decode(body) {
       writeDebugLog("bookmarks_sync ids=\(bookmarks.tweetIDs.count)")
       let result = deliverToApp(body, requestId: bookmarks.requestId)
-      recordDeliveryIfSucceeded(result)
+      recordBrowserActivity(result)
       try ChromiumFramer.writeFrame(try JSONEncoder().encode(result), to: .standardOutput)
       exit(0)
     }
@@ -328,7 +338,7 @@ do {
       writeDebugLog("x_profile_candidates items=\(profile.items.count)")
       let result = deliverToApp(body, requestId: profile.requestId)
       // 成功 ACK 才记真实送达时间；错误/旧 App 的 schema 失败不记。
-      recordDeliveryIfSucceeded(result)
+      recordBrowserActivity(result)
       try ChromiumFramer.writeFrame(try JSONEncoder().encode(result), to: .standardOutput)
       exit(0)
     }
@@ -347,7 +357,7 @@ do {
     if let live = try LiveRecordingRequest.decode(body) {
       writeDebugLog("live_recording requestId=\(live.requestId)")
       let result = deliverToApp(body, requestId: live.requestId)
-      recordDeliveryIfSucceeded(result)
+      recordBrowserActivity(result)
       try ChromiumFramer.writeFrame(try JSONEncoder().encode(result), to: .standardOutput)
       exit(0)
     }
@@ -382,7 +392,7 @@ do {
   }
   writeDebugLog("decoded_ok chars=\(envelope.characterCount) bytes=\(body.count)")
   let result = deliverToApp(body, requestId: envelope.requestId)
-  recordDeliveryIfSucceeded(result)
+  recordBrowserActivity(result)
   try ChromiumFramer.writeFrame(try JSONEncoder().encode(result), to: .standardOutput)
 } catch {
   writeDebugLog("framing_error=\(framingErrorCode(error))")

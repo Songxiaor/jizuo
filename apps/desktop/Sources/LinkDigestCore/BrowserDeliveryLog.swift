@@ -14,12 +14,13 @@ import Foundation
 /// （「最近一次同步是什么时候」），不会像状态推断那样过期成谎话。
 public struct BrowserDeliveryLog: Sendable {
   private let fileURL: URL
+  private let contactFileURL: URL
 
   /// `root` 可注入：测试写 `/private/tmp` 的干净目录，不碰真人的记录。
   public init(root: URL) {
-    self.fileURL = root
-      .appendingPathComponent("Library/Application Support/LinkDigest/BrowserSupport", isDirectory: true)
-      .appendingPathComponent("last-delivery-v1.json", isDirectory: false)
+    let dir = root.appendingPathComponent("Library/Application Support/LinkDigest/BrowserSupport", isDirectory: true)
+    self.fileURL = dir.appendingPathComponent("last-delivery-v1.json", isDirectory: false)
+    self.contactFileURL = dir.appendingPathComponent("last-contact-v1.json", isDirectory: false)
   }
 
   public static func standard() -> BrowserDeliveryLog {
@@ -27,30 +28,49 @@ public struct BrowserDeliveryLog: Sendable {
   }
 
   public func lastDelivery(for browser: BrowserSupportBrowser) -> Date? {
-    read()[browser.id]
+    read(from: fileURL)[browser.id]
   }
 
   public func allDeliveries() -> [BrowserSupportBrowser: Date] {
-    let raw = read()
-    return raw.reduce(into: [:]) { result, pair in
+    knownBrowsers(from: read(from: fileURL))
+  }
+
+  /// 每个浏览器扩展最近一次与原生通道正常通信的时间（含打开扩展弹窗查询状态/偏好、保存内容、发起录制）。
+  public func lastContact(for browser: BrowserSupportBrowser) -> Date? {
+    read(from: contactFileURL)[browser.id]
+  }
+
+  public func allContacts() -> [BrowserSupportBrowser: Date] {
+    knownBrowsers(from: read(from: contactFileURL))
+  }
+
+  /// 记录一次成功送达。
+  ///
+  /// 读-改-写而不是整份覆盖：多个浏览器共用一份记录，直接覆盖会把别人的时间抹掉。
+  /// 两个 host 同时写最坏是丢一条时间戳——这是个展示用的事实，不值得为它上锁。
+  public func record(_ browser: BrowserSupportBrowser, at date: Date = Date()) {
+    var entries = read(from: fileURL)
+    entries[browser.id] = date
+    write(entries, to: fileURL)
+  }
+
+  /// 记录一次扩展成功握手连通（不覆盖送达时间，两者独立保存）。
+  public func recordContact(_ browser: BrowserSupportBrowser, at date: Date = Date()) {
+    var entries = read(from: contactFileURL)
+    entries[browser.id] = date
+    write(entries, to: contactFileURL)
+  }
+
+  private func knownBrowsers(from raw: [String: Date]) -> [BrowserSupportBrowser: Date] {
+    raw.reduce(into: [:]) { result, pair in
       guard let browser = BrowserSupportBrowser.known(id: pair.key) else { return }
       result[browser] = pair.value
     }
   }
 
-  /// 记录一次成功送达。
-  ///
-  /// 读-改-写而不是整份覆盖：三个浏览器共用一份记录，直接覆盖会把别人的时间抹掉。
-  /// 两个 host 同时写最坏是丢一条时间戳——这是个展示用的事实，不值得为它上锁。
-  public func record(_ browser: BrowserSupportBrowser, at date: Date = Date()) {
-    var entries = read()
-    entries[browser.id] = date
-    write(entries)
-  }
-
-  private func read() -> [String: Date] {
+  private func read(from url: URL) -> [String: Date] {
     guard
-      let data = try? Data(contentsOf: fileURL),
+      let data = try? Data(contentsOf: url),
       let raw = try? JSONDecoder().decode([String: String].self, from: data)
     else { return [:] }
     let formatter = ISO8601DateFormatter()
@@ -60,15 +80,15 @@ public struct BrowserDeliveryLog: Sendable {
     }
   }
 
-  private func write(_ entries: [String: Date]) {
+  private func write(_ entries: [String: Date], to url: URL) {
     let formatter = ISO8601DateFormatter()
     let raw = entries.mapValues { formatter.string(from: $0) }
     guard let data = try? JSONEncoder().encode(raw) else { return }
     try? FileManager.default.createDirectory(
-      at: fileURL.deletingLastPathComponent(),
+      at: url.deletingLastPathComponent(),
       withIntermediateDirectories: true
     )
-    try? data.write(to: fileURL, options: .atomic)
+    try? data.write(to: url, options: .atomic)
   }
 }
 

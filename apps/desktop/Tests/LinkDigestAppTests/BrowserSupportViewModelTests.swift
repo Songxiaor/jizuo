@@ -232,6 +232,49 @@ final class BrowserSupportViewModelTests: XCTestCase {
     XCTAssertEqual(model.statuses.map(\.browser), [.chrome, .brave, .edge])
   }
 
+  /// 浏览器行必须显式展示「已连接 / 通道已连 / 未连接 / 需重连」，不再把连接状态吞掉只留「还没收到过内容」。
+  func testRowDisplayDistinguishesDeliveredContactedChannelReadyAndDisconnected() {
+    let now = Date()
+
+    let delivered = BrowserSupportSettingsView.rowDisplay(
+      state: .installed, lastDelivery: now, lastContact: now
+    )
+    XCTAssertEqual(delivered.badge, "已连接")
+    XCTAssertEqual(delivered.tone, .connected)
+    XCTAssertEqual(delivered.symbol, "checkmark.circle.fill")
+    XCTAssertTrue(delivered.detail?.contains("最近一次收到内容") == true)
+
+    let contacted = BrowserSupportSettingsView.rowDisplay(
+      state: .installed, lastDelivery: nil, lastContact: now
+    )
+    XCTAssertEqual(contacted.badge, "已连接")
+    XCTAssertEqual(contacted.tone, .connected)
+    XCTAssertEqual(contacted.symbol, "checkmark.circle.fill")
+    XCTAssertTrue(contacted.detail?.contains("扩展已连通") == true)
+    XCTAssertTrue(contacted.detail?.contains("还没收到过内容") == true)
+
+    let readyOnly = BrowserSupportSettingsView.rowDisplay(
+      state: .installed, lastDelivery: nil, lastContact: nil
+    )
+    XCTAssertEqual(readyOnly.badge, "通道已连")
+    XCTAssertEqual(readyOnly.tone, .ready)
+    XCTAssertEqual(readyOnly.symbol, "checkmark.circle")
+    XCTAssertTrue(readyOnly.detail?.contains("还没收到过内容") == true)
+
+    let notInstalled = BrowserSupportSettingsView.rowDisplay(
+      state: .notInstalled, lastDelivery: now, lastContact: now
+    )
+    XCTAssertEqual(notInstalled.badge, "未连接")
+    XCTAssertEqual(notInstalled.tone, .neutral)
+    XCTAssertNil(notInstalled.detail)
+
+    let drifted = BrowserSupportSettingsView.rowDisplay(
+      state: .drifted, lastDelivery: now, lastContact: now
+    )
+    XCTAssertEqual(drifted.badge, "需重连")
+    XCTAssertEqual(drifted.tone, .warning)
+  }
+
   private func statuses(chrome: BrowserSupportInstallState = .notInstalled) -> [BrowserSupportStatus] {
     let fingerprint = [.currentAppUnverified, .drifted, .unknownManifest].contains(chrome)
       ? "fixture-confirmation"

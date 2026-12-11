@@ -65,6 +65,8 @@ final class BrowserSupportViewModel: ObservableObject {
   /// manifest 装没装由安装器负责，那只说明「允许连接」；这一份说明「到底在不在用」。
   /// 两件事互相独立，所以不塞进 `BrowserSupportStatus`。
   @Published private(set) var lastDeliveries: [BrowserSupportBrowser: Date] = [:]
+  /// 每个浏览器扩展最近一次与原生通道正常握手通信的时间（不含报错）。
+  @Published private(set) var lastContacts: [BrowserSupportBrowser: Date] = [:]
 
   private let installer: (any BrowserSupportInstalling)?
   private let deliveryLog: BrowserDeliveryLog?
@@ -86,6 +88,10 @@ final class BrowserSupportViewModel: ObservableObject {
 
   func lastDelivery(for browser: BrowserSupportBrowser) -> Date? {
     lastDeliveries[browser]
+  }
+
+  func lastContact(for browser: BrowserSupportBrowser) -> Date? {
+    lastContacts[browser]
   }
 
   var isAvailable: Bool { installer != nil }
@@ -208,6 +214,7 @@ final class BrowserSupportViewModel: ObservableObject {
   /// 时做一次的事，不能每两秒来一遍。读一个几十字节的 JSON 才可以。
   func refreshDeliveries() {
     lastDeliveries = deliveryLog?.allDeliveries() ?? [:]
+    lastContacts = deliveryLog?.allContacts() ?? [:]
   }
 
   /// This entry guard deliberately mirrors the buttons.  Direct calls cannot
