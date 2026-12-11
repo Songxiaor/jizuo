@@ -28,10 +28,7 @@ struct SiteLoginSettingsView: View {
   @Environment(\.appTheme) private var appTheme
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @ObservedObject var mediaStorage: MediaStorageSettingsViewModel
-  @ObservedObject var browserSupport: BrowserSupportViewModel
-  var openBrowserSupport: () -> Void
   var webLoginCapture: GenericWebCaptureController? = nil
-  @State private var browserOpenError: String?
   @State private var confirmClearGenericWebSession = false
   @State private var genericWebSessionNotice: String?
   @ObservedObject private var xSession = SiteSessionController.x
@@ -84,7 +81,6 @@ struct SiteLoginSettingsView: View {
     if webLoginCapture != nil {
       genericWebLoginCard
     }
-    browserConnectionCard
 
     // 原来「无需登录」单独占一张列着 YouTube/X 的整卡——这两个站在这页没有
     // 任何可操作项，状态也永远不会变，一整张卡的视觉重量和信息量完全不匹配。
@@ -111,7 +107,6 @@ struct SiteLoginSettingsView: View {
       }
     }
     .onAppear {
-      browserSupport.refreshDeliveries()
       Task { await xSession.refreshStatus() }
       Task { await bilibiliSession.refreshStatus() }
       Task { await douyinSession.refreshStatus() }
@@ -193,62 +188,14 @@ struct SiteLoginSettingsView: View {
     .modifier(SettingsThemedCardChrome())
   }
 
-  /// 浏览器登录这一段也进一张卡：原来它裸露在站点卡下面，和上面的卡片风格断裂。
-  /// 三个等重灰按钮收成「一个主动作 + 一个图标」：「连接浏览器扩展」删掉——
-  /// 「浏览器」页已经是它的正式入口，这里再放一个只会让人以为要装两次。
-  private var browserConnectionCard: some View {
-    VStack(alignment: .leading, spacing: DesignTokens.Space.md) {
-      HStack(alignment: .center, spacing: DesignTokens.Space.md) {
-        Text("用浏览器读 X")
-          .themedFont(.headline)
-        Spacer(minLength: DesignTokens.Space.md)
-        Button { browserSupport.refreshDeliveries() } label: {
-          Image(systemName: "arrow.clockwise")
-        }
-        .buttonStyle(.appIcon)
-        .help("刷新")
-        .accessibilityLabel("刷新状态")
-        Button("浏览器登录") {
-          browserOpenError = NSWorkspace.shared.open(XExternalLoginPolicy.loginURL)
-            ? nil : "未能打开默认浏览器，请检查系统设置后重试。"
-        }
-        .buttonStyle(.appProminent(appTheme.accent))
-        .accessibilityIdentifier("site-login-x-browser")
-      }
-      Text("在浏览器登录 X，用扩展读作品")
-        .themedFont(.subheadline)
-        .foregroundStyle(.secondary)
-        .fixedSize(horizontal: false, vertical: true)
-      if let recent = browserSupport.lastDeliveries.max(by: { $0.value < $1.value }) {
-        Text("最近收到 \(recent.key.displayName) 的内容：\(recent.value.formatted(date: .abbreviated, time: .shortened))")
-          .themedFont(.subheadline)
-      } else {
-        Text("还没收到过浏览器送来的内容。先在「浏览器」连上扩展，再从 X 主页发一次作品清单。")
-          .themedFont(.subheadline)
-      }
-      Text("收到过不代表浏览器现在在线或 X 登录还有效；和上面汲作里的登录分开算。")
-        .themedFont(.caption2)
-        .foregroundStyle(.secondary)
-      if let browserOpenError {
-        SettingsInlineNotice(message: browserOpenError, tone: .warning)
-          .transition(DesignTokens.Transition.reveal(edge: .top, reduceMotion: reduceMotion))
-      }
-    }
-    .animation(reduceMotion ? nil : DesignTokens.Motion.quick, value: browserOpenError != nil)
-    .padding(.vertical, DesignTokens.Space.md)
-    .padding(.horizontal, DesignTokens.Space.lg)
-    .modifier(SettingsThemedCardChrome())
-    .accessibilityIdentifier("site-login-browser-connection")
-  }
+  // MARK: - 站点合一的行组卡
 
-  // MARK: - 三站合一的行组卡
-
-  /// 三个站点收进一张卡，一站一行、hairline 分隔——排布上是 `SettingsRowGroup`
+  /// 站点收进一张卡，一站一行、hairline 分隔——排布上是 `SettingsRowGroup`
   /// 的样子，只是这页不在 Form 里，卡面自己画（见文件头注释）。
   @ViewBuilder
   private var sitesCard: some View {
     VStack(spacing: 0) {
-      siteRow(platform: .x, session: xSession, caption: "博主主页；与浏览器登录独立")
+      siteRow(platform: .x, session: xSession, caption: "博主主页；Google/Apple 登录用户直接用浏览器扩展抓即可")
       siteRowDivider
       siteRow(
         platform: .bilibili,

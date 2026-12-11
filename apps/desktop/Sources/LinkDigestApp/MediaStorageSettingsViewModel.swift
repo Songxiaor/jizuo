@@ -375,6 +375,14 @@ final class MediaStorageSettingsViewModel: ObservableObject {
     state = .saved
   }
 
+  /// 当前生效的视频存放目录（自定义优先，否则回落到 App 默认目录），供「打开」按钮直达访达。
+  var resolvedOpenDirectoryURL: URL? {
+    if let custom = try? store.resolvedDirectoryURL() {
+      return custom
+    }
+    return mediaStore?.mediaRoot
+  }
+
   func presentBilibiliLogin() {
     isBilibiliLoginPresented = true
   }

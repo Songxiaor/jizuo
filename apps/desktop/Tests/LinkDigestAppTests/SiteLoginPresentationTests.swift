@@ -92,11 +92,11 @@ final class SiteLoginPresentationTests: XCTestCase {
     XCTAssertTrue(
       text.contains("private func siteRow("),
       "三个站点必须收进同一个行构件，不能各写一份，否则文案和交互迟早各自漂移")
-    // 卡面只允许三张：三站共用的 `sitesCard`、「通用网页登录采集」卡、页尾「通过本机浏览器读取 X」卡。
+    // 卡面只允许两张：站点共用的 `sitesCard` 与「通用网页登录采集」卡（已移除冗余的「用浏览器读 X」卡）。
     // 站点行本身（`siteRow`）不许再套卡面——那正是「一站一张卡」的退化路径。
     XCTAssertEqual(
-      occurrences(of: ".modifier(SettingsThemedCardChrome())", in: text), 3,
-      "站点行组卡 + 通用网页登录采集卡 + 浏览器卡各一张；多出来的必然是站点行各自套了卡面")
+      occurrences(of: ".modifier(SettingsThemedCardChrome())", in: text), 2,
+      "站点行组卡 + 通用网页登录采集卡各一张；多出来的必然是站点行各自套了卡面")
     let siteRowBody = text.range(of: "private func siteRow(").map { String(text[$0.lowerBound...]) } ?? ""
     let siteRowOnly = siteRowBody.range(of: "// MARK: - 卡片零件").map { String(siteRowBody[..<$0.lowerBound]) } ?? siteRowBody
     XCTAssertFalse(

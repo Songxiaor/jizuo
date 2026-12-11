@@ -10,6 +10,7 @@ import SwiftUI
 struct MCPSettingsView: View {
   @Environment(\.appTheme) private var theme
   @ObservedObject var model: MCPController
+  var semanticSearch: SemanticSearchService? = nil
   var onOpenSemanticSearch: (() -> Void)? = nil
   /// 复制失败的提示（成功只让按钮临时亮「已复制」）。几秒后自己收掉。
   @State private var copyNotice = ""
@@ -126,17 +127,35 @@ struct MCPSettingsView: View {
       }
 
       if let onOpenSemanticSearch {
+        let isSemanticReady = semanticSearch?.isReady == true
+        let isSemanticWorking = semanticSearch?.isEnabled == true && !isSemanticReady
         SettingsCard(
           title: "语义搜索增强",
-          summary: "开启「按意思搜」后，AI 助手搜索会自动带出意思相近的内容",
+          summary: isSemanticReady
+            ? "「按意思搜」已开启，AI 助手搜索会自动带出意思相近的内容"
+            : "开启「按意思搜」后，AI 助手搜索会自动带出意思相近的内容",
           details: "本机免费运行，不外发内容；同时支持跨平台查重识别高度相似的搬运内容。",
           summaryPlacement: .aboveControl,
           controlWidth: .full,
           control: { EmptyView() },
           titleAccessory: {
-            Button("去开启", action: onOpenSemanticSearch)
-              .buttonStyle(.appNormal)
-              .accessibilityIdentifier("mcp-open-semantic-search")
+            HStack(spacing: DesignTokens.Space.sm) {
+              if isSemanticReady {
+                Text("已开启")
+                  .themedFont(.caption, weight: .semibold)
+                  .foregroundStyle(theme.success)
+                  .padding(.horizontal, 7)
+                  .padding(.vertical, 2)
+                  .background(theme.success.opacity(0.14), in: Capsule())
+              } else if isSemanticWorking {
+                Text("准备中")
+                  .themedFont(.caption, weight: .medium)
+                  .foregroundStyle(.secondary)
+              }
+              Button(isSemanticReady ? "查看设置" : (isSemanticWorking ? "查看进度" : "去开启"), action: onOpenSemanticSearch)
+                .buttonStyle(.appNormal)
+                .accessibilityIdentifier("mcp-open-semantic-search")
+            }
           }
         )
       }

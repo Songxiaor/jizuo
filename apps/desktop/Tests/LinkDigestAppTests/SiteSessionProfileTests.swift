@@ -14,7 +14,7 @@ final class SiteSessionProfileTests: XCTestCase {
                   "https://accounts.google.com:8443", "javascript:alert(1)"] {
       XCTAssertFalse(XExternalLoginPolicy.isProviderURL(URL(string: value)), value)
     }
-    XCTAssertEqual(XExternalLoginPolicy.loginURL.absoluteString, "https://x.com/i/flow/login")
+    XCTAssertEqual(XExternalLoginPolicy.loginURL.absoluteString, "https://x.com/home")
     XCTAssertFalse(SiteSessionProfile.x.isAllowedHost("accounts.google.com"))
   }
 

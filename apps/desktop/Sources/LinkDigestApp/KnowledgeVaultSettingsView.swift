@@ -54,12 +54,19 @@ struct KnowledgeVaultSettingsView: View {
               .frame(maxWidth: .infinity, alignment: .leading)
               .help(model.missingDirectoryPath ?? model.directoryPath ?? "尚未选择")
               .accessibilityIdentifier("knowledge-vault-directory")
+            if let path = model.directoryPath, !model.isDirectoryMissing {
+              Button("打开") {
+                NSWorkspace.shared.open(URL(fileURLWithPath: path))
+              }
+              .buttonStyle(.appNormal)
+              .accessibilityIdentifier("knowledge-vault-open")
+            }
             Button(model.directoryPath != nil ? "更改" : (model.hasDirectory ? "重新选择" : "选择文件夹"), action: chooseDirectory)
               .buttonStyle(.appNormal)
               .accessibilityIdentifier("knowledge-vault-choose")
-            // 危险动作：文字按钮 + 危险色，和「更改文件夹」拉开层级，并二次确认。
+            // 正常已同步态保持克制次要风格，危险红字留在二次确认框的 role: .destructive 中。
             Button("停止同步") { isClearConfirmationPresented = true }
-              .buttonStyle(.appDestructive(appTheme.danger))
+              .buttonStyle(.appNormal)
               .disabled(!model.hasDirectory)
               .accessibilityIdentifier("knowledge-vault-clear")
               .confirmationDialog(

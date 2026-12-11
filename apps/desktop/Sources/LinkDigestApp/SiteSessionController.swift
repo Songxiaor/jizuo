@@ -335,7 +335,8 @@ struct SiteLoginWebView: NSViewRepresentable {
 }
 
 enum XExternalLoginPolicy {
-  static let loginURL = URL(string: "https://x.com/i/flow/login")!
+  /// 跳到主页而非 `/i/flow/login`：未登录时 X 会自动引导登录，已登录时直接进主页，不会强行覆盖登录弹窗。
+  static let loginURL = URL(string: "https://x.com/home")!
 
   static func isProviderURL(_ url: URL?) -> Bool {
     guard let url, url.scheme == "https", url.user == nil, url.password == nil,

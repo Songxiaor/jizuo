@@ -521,6 +521,7 @@ struct ProviderSettingsView: View {
         case .mcp:
           MCPSettingsView(
             model: MCPController.shared,
+            semanticSearch: historyModel?.semanticSearch,
             onOpenSemanticSearch: { navigate(to: .semanticSearch) }
           ).typeErased()
         case .service: serviceTab.typeErased()
@@ -903,7 +904,7 @@ struct ProviderSettingsView: View {
   @ViewBuilder private var onlineTranscriptionRow: some View {
   assignmentRow(
     title: UISettingsPresentation.onlineTranscriptionTitle,
-    caption: "给超过 200MB、无法本机导入的视频用。"
+    caption: "本机识别不满意时，可改用云端语音模型（可能产生模型费用）。"
   ) {
     VStack(alignment: .trailing, spacing: DesignTokens.Space.xs) {
       preferenceModelAssignmentControl(
@@ -2607,9 +2608,7 @@ struct ProviderSettingsView: View {
         BrowserSupportSettingsView(model: browserSupport, appModel: appModel)
       }
       SettingsEmbeddedSection(anchor: SettingsTab.siteLogin.rawValue) {
-        SiteLoginSettingsView(mediaStorage: mediaStorage, browserSupport: browserSupport,
-                              openBrowserSupport: { navigate(to: .browserSupport) },
-                              webLoginCapture: webLoginCapture)
+        SiteLoginSettingsView(mediaStorage: mediaStorage, webLoginCapture: webLoginCapture)
       }
       SettingsEmbeddedSection(anchor: SettingsTab.comments.rawValue) {
         commentsTab
@@ -2714,7 +2713,10 @@ struct ProviderSettingsView: View {
   /// 按意思搜和发送授权挪去「AI 模型与工序」和别的本机 AI 功能一起（审查 10-13）。
   private var dataTab: some View {
     SettingsPlainPage {
-      pageHeader(for: .dataBackup, caption: "把全部资料存成一个文件，随时能换回旧的")
+      pageHeader(for: .dataBackup, caption: "备份全部资料或清理重复与废页，随时可恢复")
+      SettingsEmbeddedSection(anchor: SettingsTab.dataBackup.rawValue, showsHeader: false) {
+        DataBackupSettingsView()
+      }
       if let libraryCleanup {
         SettingsCard(
           title: "重复与废页清理",
@@ -2729,9 +2731,6 @@ struct ProviderSettingsView: View {
               .accessibilityIdentifier("settings-open-library-cleanup")
           }
         )
-      }
-      SettingsEmbeddedSection(anchor: SettingsTab.dataBackup.rawValue, showsHeader: false) {
-        DataBackupSettingsView()
       }
     }
   }

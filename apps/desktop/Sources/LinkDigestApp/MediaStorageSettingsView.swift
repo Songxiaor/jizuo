@@ -102,6 +102,14 @@ struct MediaStorageSettingsView: View {
                 .textSelection(.enabled)
                 .foregroundStyle(.secondary)
                 .accessibilityIdentifier("media-storage-directory")
+              if let folderURL = model.resolvedOpenDirectoryURL {
+                Button("打开") {
+                  try? FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
+                  NSWorkspace.shared.open(folderURL)
+                }
+                .buttonStyle(.appNormal)
+                .accessibilityIdentifier("media-storage-open-directory")
+              }
               Button(model.usesCustomDirectory ? "更改文件夹" : "选择文件夹", action: chooseDirectory)
                 .buttonStyle(.appNormal)
                 .accessibilityIdentifier("media-storage-choose")
@@ -296,6 +304,13 @@ struct MediaStorageSettingsView: View {
             .lineLimit(1)
             .truncationMode(.middle)
             .foregroundStyle(.secondary)
+          Button("打开") {
+            let url = controller.preferences.recordingDirectory
+            try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            NSWorkspace.shared.open(url)
+          }
+          .buttonStyle(.appNormal)
+          .accessibilityIdentifier("media-storage-open-live-directory")
           Button("更改文件夹") { chooseLiveRecordingDirectory(controller) }
             .buttonStyle(.appNormal)
           if controller.preferences.customDirectoryPath != nil {
