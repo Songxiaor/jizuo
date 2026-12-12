@@ -114,12 +114,25 @@ public final class CohereLocalModelManager: @unchecked Sendable {
     var isDir: ObjCBool = false
     guard fm.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue else { return false }
 
-    let encoderDir = dir.appendingPathComponent(ModelNames.CohereTranscribe.encoderCompiledFile, isDirectory: true)
-    let decoderDir = dir.appendingPathComponent(ModelNames.CohereTranscribe.decoderCacheExternalV3CompiledFile, isDirectory: true)
+    let encoderCandidates = [
+      ModelNames.CohereTranscribe.encoderV3CompiledFile,
+      ModelNames.CohereTranscribe.encoderV2CompiledFile,
+      ModelNames.CohereTranscribe.encoderCompiledFile,
+    ]
+    let decoderCandidates = [
+      ModelNames.CohereTranscribe.decoderCacheExternalV4CompiledFile,
+      ModelNames.CohereTranscribe.decoderCacheExternalV3CompiledFile,
+    ]
     let vocabFile = dir.appendingPathComponent(ModelNames.CohereTranscribe.vocab, isDirectory: false)
 
-    guard hasNonEmptyBundle(encoderDir),
-          hasNonEmptyBundle(decoderDir),
+    let hasEncoder = encoderCandidates.contains {
+      hasNonEmptyBundle(dir.appendingPathComponent($0, isDirectory: true))
+    }
+    let hasDecoder = decoderCandidates.contains {
+      hasNonEmptyBundle(dir.appendingPathComponent($0, isDirectory: true))
+    }
+    guard hasEncoder,
+          hasDecoder,
           hasNonEmptyFile(vocabFile)
     else { return false }
 
@@ -221,7 +234,8 @@ private actor CohereLoadedModelCache {
       decoderDir: directory,
       vocabDir: directory,
       model: model,
-      decoderVariant: .v3
+      decoderVariant: nil,
+      wordTimestamps: false
     )
     cached = (engine, loaded)
     return (pipeline, loaded)

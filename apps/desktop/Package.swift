@@ -22,7 +22,9 @@ let package = Package(
     .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.9.5"),
     // 本机说话人分离（2026-09-23 Syc 批准）与可选本机 Cohere Transcribe 2 语音转写。
     // 代码 Apache-2.0；模型均按需从 HuggingFace 下载到本机数据目录，之后完全离线，录音不出本机。
-    .package(url: "https://github.com/FluidInference/FluidAudio.git", exact: "0.18.6"),
+    // 临时锁到 FluidAudio PR #1247 (752caf5e)：修复 0.18.6 在 CoherePipeline 长音频多段转写时
+    // CoreML IOSurface 句柄持续累积撞穿单进程 16384 上限闪退 (#1245)；待 0.18.7 发版后切回 exact。
+    .package(url: "https://github.com/FluidInference/FluidAudio.git", revision: "752caf5e20e48a576f131a50edc7c15db1cde424"),
     .package(path: "../../packages/LinkDigestShared"),
   ],
   targets: [

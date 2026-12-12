@@ -86,6 +86,16 @@ final class CohereLocalVideoTranscriberTests: XCTestCase {
       manager.delete(.cohereTranscribe2Nano)
       XCTAssertFalse(manager.isInstalled(.cohereTranscribe2Nano))
       XCTAssertEqual(manager.installedDiskBytes(.cohereTranscribe2Nano), 0)
+
+      // 验证 FluidAudio PR #1242/#1247 之后的新版 v3 encoder + v4 decoder 布局也能识别为已安装
+      let v4EncWeights = repoDir.appendingPathComponent("cohere_encoder_v3.mlmodelc/weights", isDirectory: true)
+      let v4DecWeights = repoDir.appendingPathComponent("cohere_decoder_cache_external_v4.mlmodelc/weights", isDirectory: true)
+      try FileManager.default.createDirectory(at: v4EncWeights, withIntermediateDirectories: true)
+      try FileManager.default.createDirectory(at: v4DecWeights, withIntermediateDirectories: true)
+      try Data(repeating: 0xAB, count: 1024).write(to: v4EncWeights.appendingPathComponent("weight.bin"))
+      try Data(repeating: 0xCD, count: 512).write(to: v4DecWeights.appendingPathComponent("weight.bin"))
+      try Data("{\"0\":\"<unk>\"}".utf8).write(to: repoDir.appendingPathComponent("vocab.json"))
+      XCTAssertTrue(manager.isInstalled(.cohereTranscribe2Nano))
     }
   }
 
