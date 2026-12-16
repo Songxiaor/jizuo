@@ -107,7 +107,7 @@ enum GalleryCoverAdmission {
     if matches(host, ["douyinpic.com", "byteimg.com", "pstatp.com", "douyinstatic.com", "douyin.com", "iesdouyin.com"]) {
       return "douyin"
     }
-    if matches(host, ["xhscdn.com", "xiaohongshu.com"]) { return "xiaohongshu" }
+    if matches(host, ["xhscdn.com", "rednotecdn.com", "xiaohongshu.com", "rednote.com"]) { return "xiaohongshu" }
     if matches(host, ["hdslb.com", "bilibili.com"]) { return "bilibili" }
     if matches(host, ["twimg.com"]) { return "x" }
     if matches(host, ["ytimg.com", "youtube.com"]) { return "youtube" }
@@ -140,7 +140,8 @@ enum DouyinProfilePreviewResource {
   private static func imageReferer(_ url: URL) -> String {
     let host = url.host?.lowercased() ?? ""
     if host == "mmbiz.qpic.cn" { return "https://mp.weixin.qq.com/" }
-    if host.hasSuffix("xhscdn.com") || host.hasSuffix("xiaohongshu.com") {
+    if host.hasSuffix("xhscdn.com") || host.hasSuffix("rednotecdn.com")
+      || host.hasSuffix("xiaohongshu.com") || host.hasSuffix("rednote.com") {
       return "https://www.xiaohongshu.com/"
     }
     if host.hasSuffix("hdslb.com") || host.hasSuffix("bilibili.com") {

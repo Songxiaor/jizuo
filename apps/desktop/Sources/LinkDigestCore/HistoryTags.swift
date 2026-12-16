@@ -243,7 +243,7 @@ public enum HistoryPlatformRegistry {
     .init(canonicalHost: "x.com", displayName: "X", exactHosts: ["x.com", "twitter.com"], bundledAssetName: "x.com"),
     .init(canonicalHost: "youtube.com", displayName: "YouTube", exactHosts: ["youtube.com", "youtu.be"], bundledAssetName: "youtube"),
     .init(canonicalHost: "bilibili.com", displayName: "哔哩哔哩", exactHosts: ["bilibili.com", "b23.tv"], bundledAssetName: "bilibili"),
-    .init(canonicalHost: "xiaohongshu.com", displayName: "小红书", exactHosts: ["xiaohongshu.com", "xhslink.com"], bundledAssetName: "xiaohongshu"),
+    .init(canonicalHost: "xiaohongshu.com", displayName: "小红书", exactHosts: ["xiaohongshu.com", "rednote.com", "xhslink.com", "xhslink.cn"], bundledAssetName: "xiaohongshu"),
     .init(canonicalHost: "zhihu.com", displayName: "知乎", exactHosts: ["zhihu.com", "zhuanlan.zhihu.com"], bundledAssetName: "zhihu"),
     .init(canonicalHost: "weibo.com", displayName: "微博", exactHosts: ["weibo.com", "weibo.cn"], bundledAssetName: "weibo"),
     .init(canonicalHost: "medium.com", displayName: "Medium", exactHosts: ["medium.com"], bundledAssetName: "medium"),

@@ -1688,12 +1688,12 @@ struct MainWindowLaunchGuard: ViewModifier {
             }
           }
         } else if value.allowsAutomaticEnrichment,
-                  mediaStoragePreference.autoSaveCapturedVideo,
                   let descriptor = value.mediaDescriptor,
+                  (mediaStoragePreference.autoSaveCapturedVideo || descriptor.platform == "xiaohongshu"),
                   let media = CurrentCaptureMediaPreview.favoriteMedia(descriptor) {
           let taskID = value.taskID
           let snapshotID = value.snapshotID
-          let pageURL = value.document.url
+          let pageURL = descriptor.pageURL.isEmpty ? value.document.url : descriptor.pageURL
           Task { @MainActor in
             await historyModel.autoSaveCapturedMedia(
               media,

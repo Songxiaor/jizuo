@@ -16,7 +16,7 @@ public enum BrowserCaptureHostPolicy {
 
   /// 资源读不到时的兜底，与 JSON 内容保持一致（有测试比对两份）。
   static let fallbackHosts: [String] = [
-    "douyin.com", "iesdouyin.com", "xiaohongshu.com", "xhslink.com", "xhslink.cn",
+    "douyin.com", "iesdouyin.com", "xiaohongshu.com", "rednote.com", "xhslink.com", "xhslink.cn",
     "x.com", "twitter.com", "bilibili.com", "b23.tv", "mp.weixin.qq.com",
     "youtube.com", "youtu.be", "zhihu.com", "reddit.com", "github.com", "medium.com",
   ]

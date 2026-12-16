@@ -234,6 +234,9 @@ describe("browser capture relay", () => {
     expect(classifyRelayLanding(
       "https://www.xiaohongshu.com/404?source=/404/sec_x&error_code=300031&error_msg=当前笔记暂时无法浏览#jizuo-relay",
     )).toEqual({ blocked: true, reason: "note_unavailable" });
+    expect(classifyRelayLanding(
+      "https://www.rednote.com/404?error_code=300031#jizuo-relay",
+    )).toEqual({ blocked: true, reason: "note_unavailable" });
     expect(classifyRelayLanding("https://www.xiaohongshu.com/website-login")).toEqual({
       blocked: true, reason: "login_required",
     });

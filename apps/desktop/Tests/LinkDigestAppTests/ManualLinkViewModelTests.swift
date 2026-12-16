@@ -1841,6 +1841,73 @@ final class ManualLinkViewModelTests: XCTestCase {
     XCTAssertEqual(repository.acceptedDocuments.first?.text, "浏览器里抓回来的正文")
   }
 
+  /// 浏览器代抓返回 V2 信封（带 directFile 媒体描述符）时，队列应把其中的视频地址
+  /// 交给下载回调，而不是因为 legacy `document.media == nil` 误报 `no_media_found`。
+  @MainActor
+  func testRelayedV2CaptureDownloadsDirectFileMediaWhenRequested() async throws {
+    let repository = ManualVMRepository()
+    let downloaded = SendableBox<[(videoURL: String, pageURL: String)]>([])
+    let model = ManualLinkViewModel(
+      captureService: .init(fetcher: ManualVMFailingFetcher(error: .loginRequired)),
+      clipboard: ManualVMClipboard(nil),
+      onMediaCaptured: { media, _, _, pageURL in
+        downloaded.mutate { $0.append((media.videoURL, pageURL)) }
+      }
+    )
+    model.configure(
+      history: HistoryApplicationService(repository: repository),
+      storageWriteGate: StorageWriteGate(initialAvailability: .writable),
+      nowMilliseconds: { 1 },
+      captureSink: { _ in }
+    )
+    let v2Object: [String: Any] = [
+      "version": 2,
+      "requestId": "relay-v2-video",
+      "createdAt": "2026-12-16T00:00:00Z",
+      "source": [
+        "kind": "browser_capture",
+        "url": "https://www.xiaohongshu.com/explore/6b1c0ea0000000001100ce56",
+        "title": "小红书视频",
+        "platform": "xiaohongshu",
+      ],
+      "capture": [
+        "method": "rendered_dom",
+        "text": "浏览器里抓回来的视频配文",
+        "characterCount": 12,
+        "completeness": "full_article",
+        "capturedAt": "2026-12-16T00:00:00Z",
+      ],
+      "evidence": ["sourceLabel": "test", "usedCookie": false],
+      "media": [
+        "kind": "directFile",
+        "pageURL": "https://www.rednote.com/discovery/item/6b1c0ea0000000001100ce56?xsec_token=abc",
+        "canonicalURL": "https://www.xiaohongshu.com/explore/6b1c0ea0000000001100ce56",
+        "platform": "xiaohongshu",
+        "ephemeralPlaybackURL": "https://sns-v14.rednotecdn.com/stream/1080p.mp4?sign=c&t=6a68c2f0",
+        "mimeType": "video/mp4",
+        "transcriptionCapability": "supported",
+        "candidateCount": 1,
+        "selectionReason": "singleCandidate",
+        "playbackState": "playing",
+      ],
+    ]
+    let v2Envelope = try CaptureWireEnvelope.decode(try JSONSerialization.data(withJSONObject: v2Object))
+    guard case let .v2(wire) = v2Envelope else { return XCTFail("expected v2 envelope") }
+    let relay = ManualVMFakeRelay(
+      result: .success(RelayedCapture(document: CapturedDocument(wire: wire), envelope: v2Envelope))
+    )
+    model.browserRelay = relay
+
+    let url = "https://www.rednote.com/discovery/item/6b1c0ea0000000001100ce56?xsec_token=abc"
+    _ = try model.enqueueMCPLinks([url], downloadsVideo: true)
+    await waitForEmptyQueue(model)
+
+    XCTAssertEqual(downloaded.value.count, 1)
+    XCTAssertEqual(downloaded.value.first?.videoURL, "https://sns-v14.rednotecdn.com/stream/1080p.mp4?sign=c&t=6a68c2f0")
+    XCTAssertEqual(downloaded.value.first?.pageURL, url)
+    XCTAssertNotEqual(model.captureDownloadStatuses[url], "no_media_found")
+  }
+
   /// 扩展没连上时，失败原因要指名道姓，且不能再让用户手动操作；
   /// 这类失败和链接无关，下次提交仍应允许重试。
   @MainActor

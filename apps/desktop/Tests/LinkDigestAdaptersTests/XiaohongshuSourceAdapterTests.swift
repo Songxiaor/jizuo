@@ -31,6 +31,8 @@ final class XiaohongshuSourceAdapterTests: XCTestCase {
   func testClaimsNoteAndShortLinkHosts() {
     XCTAssertTrue(adapter.takesOwnership(of: URL(string: "https://www.xiaohongshu.com/explore/648c70cf")!))
     XCTAssertTrue(adapter.takesOwnership(of: URL(string: "https://www.xiaohongshu.com/discovery/item/648c70cf")!))
+    XCTAssertTrue(adapter.takesOwnership(of: URL(string: "https://www.rednote.com/discovery/item/6b1c0ea0000000001100ce56")!))
+    XCTAssertTrue(XiaohongshuURL.matchesSessionHost(URL(string: "https://www.rednote.com/discovery/item/6b1c0ea0000000001100ce56")!))
     // 短链 302 到主站，同样要登录才有正文。
     XCTAssertTrue(adapter.takesOwnership(of: URL(string: "https://xhslink.com/a/AbCdEf")!))
     XCTAssertTrue(adapter.takesOwnership(of: URL(string: "https://xhslink.cn/o/5SGH7HyxwIk")!))
@@ -476,5 +478,109 @@ final class XiaohongshuLoginWallTests: XCTestCase {
       </head></html>
       """
     XCTAssertEqual(XiaohongshuPageParser.parse(html: note)?.title, "三天两夜厦门citywalk路线")
+
+    let rednote = """
+      <html><head>
+      <meta property="og:title" content="How AI Workflows Work - rednote">
+      <meta property="og:description" content="Clean note description on rednote.">
+      </head></html>
+      """
+    XCTAssertEqual(XiaohongshuPageParser.parse(html: rednote)?.title, "How AI Workflows Work")
+  }
+
+  func testMediaV2PrefersCompleteMP4EF4OverVideoOnlyFMP4AndAcceptsRednoteCDN() throws {
+    let id = XiaohongshuFixtures.noteID
+    let mediaV2Object: [String: Any] = [
+      "stream": [
+        "EF5": [[
+          "format": "fmp4",
+          "video_codec": "hevc",
+          "width": 1080,
+          "height": 1920,
+          "video_bitrate": 3_000_000,
+          "master_url": "http://sns-v14.rednotecdn.com/stream/video-only.m4s?sign=a&t=6a68c2f0",
+        ]],
+        "EF4": [
+          [
+            "format": "mp4",
+            "video_codec": "h264",
+            "audio_codec": "aac",
+            "width": 720,
+            "height": 1280,
+            "video_bitrate": 900_000,
+            "master_url": "http://sns-v14.rednotecdn.com/stream/720p.mp4?sign=b&t=6a68c2f0",
+            "backup_urls": ["http://sns-bak-v1.rednotecdn.com/stream/720p.mp4"],
+            "duration": 41_000,
+          ],
+          [
+            "format": "mp4",
+            "video_codec": "h264",
+            "audio_codec": "aac",
+            "width": 1080,
+            "height": 1920,
+            "video_bitrate": 2_100_000,
+            "master_url": "http://sns-v14.rednotecdn.com/stream/1080p.mp4?sign=c&t=6a68c2f0",
+            "backup_urls": ["http://sns-bak-v1.rednotecdn.com/stream/1080p.mp4"],
+            "duration": 41_000,
+          ],
+        ],
+      ],
+    ]
+    let mediaV2JSON = String(
+      decoding: try JSONSerialization.data(withJSONObject: mediaV2Object),
+      as: UTF8.self
+    )
+    let state: [String: Any] = [
+      "note": [
+        "noteDetailMap": [
+          id: [
+            "note": [
+              "title": "Rednote Video - rednote",
+              "desc": "视频正文",
+              "noteType": "video",
+              "user": ["nickname": "测试作者"],
+              "imageList": [["urlDefault": "http://sns-webpic-qc.rednotecdn.com/cover.jpg"]],
+              "video": [
+                "capa": ["duration": 41],
+                "media": ["stream": [:]],
+                "mediaV2": mediaV2JSON,
+              ],
+            ],
+          ],
+        ],
+      ],
+    ]
+    let stateJSON = String(decoding: try JSONSerialization.data(withJSONObject: state), as: UTF8.self)
+    let html = "<script>window.__INITIAL_STATE__=\(stateJSON)</script>"
+
+    let parsed = try XCTUnwrap(XiaohongshuPageParser.parseInitialState(html: html, noteID: id))
+    XCTAssertEqual(parsed.title, "Rednote Video")
+    XCTAssertTrue(parsed.isVideo)
+    XCTAssertEqual(parsed.imageURLs.first?.absoluteString, "https://sns-webpic-qc.rednotecdn.com/cover.jpg")
+    XCTAssertEqual(parsed.video?.url.absoluteString, "https://sns-v14.rednotecdn.com/stream/1080p.mp4?sign=c&t=6a68c2f0")
+    XCTAssertEqual(parsed.video?.durationSeconds, 41)
+    XCTAssertFalse(parsed.video?.fallbackURLs.contains { $0.absoluteString.contains("video-only.m4s") } ?? true)
+  }
+
+  func testSanitizesNonJSONJavaScriptLiteralsInInitialStateWithoutCorruptingStrings() throws {
+    let id = XiaohongshuFixtures.noteID
+    let html = """
+      <script>window.__INITIAL_STATE__={"translate":{"originalCommentIds":new Set([]),"cache":new Map(),"at":new Date(1700000000000),"missing":undefined,"list":[undefined,NaN]},"note":{"noteDetailMap":{"\(id)":{"note":{"title":"Keep new Set([]) in title","desc":"保留字面 undefined 与 new Set([])","type":"video","user":{"nickname":"南喜开箱Pro"},"video":{"mediaV2":"{\\"stream\\":{\\"h264\\":[{\\"format\\":\\"mp4\\",\\"video_codec\\":\\"h264\\",\\"audio_codec\\":\\"aac\\",\\"master_url\\":\\"http://sns-v11.rednotecdn.com/stream/demo.mp4\\"}]}}"}}}}}};</script>
+      """
+    let parsed = try XCTUnwrap(XiaohongshuPageParser.parseInitialState(html: html, noteID: id))
+    XCTAssertEqual(parsed.title, "Keep new Set([]) in title")
+    XCTAssertEqual(parsed.desc, "保留字面 undefined 与 new Set([])")
+    XCTAssertEqual(parsed.author, "南喜开箱Pro")
+    XCTAssertEqual(parsed.video?.url.absoluteString, "https://sns-v11.rednotecdn.com/stream/demo.mp4")
+  }
+
+  func testRednoteLoginBoilerplateIsRejected() {
+    let loginShell = """
+      <html><head>
+      <meta property="og:title" content="Log in - rednote - share, connect, love">
+      <meta property="og:description" content="Join rednote and connect with people from around the world">
+      </head></html>
+      """
+    XCTAssertNil(XiaohongshuPageParser.parse(html: loginShell))
   }
 }

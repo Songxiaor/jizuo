@@ -231,7 +231,8 @@ public enum LibraryDuplicateAudit {
     let path = components.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
 
     // 1. 小红书：/explore/<id>、/discovery/item/<id>、/search_result/<id> 归为同一作品。
-    if host == "xiaohongshu.com" || host.hasSuffix(".xiaohongshu.com") {
+    if host == "xiaohongshu.com" || host.hasSuffix(".xiaohongshu.com")
+      || host == "rednote.com" || host.hasSuffix(".rednote.com") {
       if let id = firstCapture(in: path, pattern: #"^(?:explore|discovery/item|search_result)/([0-9a-fA-F]{16,32})$"#) {
         return "platform:xiaohongshu:\(id.lowercased())"
       }

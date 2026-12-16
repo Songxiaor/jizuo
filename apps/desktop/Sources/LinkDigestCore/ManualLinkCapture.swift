@@ -350,7 +350,9 @@ public enum CapturePlatformDetection {
       || host == "iesdouyin.com" || host.hasSuffix(".iesdouyin.com")
     { return "douyin" }
     if host == "bilibili.com" || host.hasSuffix(".bilibili.com") || host == "b23.tv" { return "bilibili" }
-    if host == "xiaohongshu.com" || host.hasSuffix(".xiaohongshu.com") || host == "xhslink.com" {
+    if host == "xiaohongshu.com" || host.hasSuffix(".xiaohongshu.com")
+      || host == "rednote.com" || host.hasSuffix(".rednote.com")
+      || host == "xhslink.com" || host == "xhslink.cn" {
       return "xiaohongshu"
     }
     if host == "zhihu.com" || host.hasSuffix(".zhihu.com") { return "zhihu" }

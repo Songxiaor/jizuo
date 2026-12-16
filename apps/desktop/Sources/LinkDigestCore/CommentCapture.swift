@@ -77,7 +77,7 @@ public enum CommentCapture {
        path.range(of: #"/(video|note)/\d+"#, options: .regularExpression) != nil || has("modal_id") {
       return "douyin"
     }
-    if on("xiaohongshu.com"),
+    if on("xiaohongshu.com") || on("rednote.com"),
        path.range(of: #"/(explore|discovery/item)/[0-9a-fA-F]+"#, options: .regularExpression) != nil {
       return "xiaohongshu"
     }

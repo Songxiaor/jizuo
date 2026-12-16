@@ -166,6 +166,11 @@ final class BrowserCaptureJobTests: XCTestCase {
   func testHostPolicyMatchesTheExtensionWhitelist() throws {
     XCTAssertTrue(BrowserCaptureHostPolicy.allows(URL(string: "https://v.douyin.com/abc")!))
     XCTAssertTrue(BrowserCaptureHostPolicy.allows(URL(string: "https://www.xiaohongshu.com/explore/1")!))
+    XCTAssertTrue(BrowserCaptureHostPolicy.allows(URL(string: "https://www.rednote.com/discovery/item/6b1c0ea0000000001100ce56")!))
+    XCTAssertTrue(BrowserCaptureJobMatching.matches(
+      candidate: "https://www.rednote.com/discovery/item/6b1c0ea0000000001100ce56?xsec_token=abc",
+      jobURL: "https://www.xiaohongshu.com/explore/6b1c0ea0000000001100ce56"
+    ))
     XCTAssertTrue(BrowserCaptureHostPolicy.allows(URL(string: "https://mp.weixin.qq.com/s/1")!))
     XCTAssertFalse(BrowserCaptureHostPolicy.allows(URL(string: "https://example.test/article")!))
     XCTAssertFalse(BrowserCaptureHostPolicy.allows(URL(string: "https://notdouyin.com/video/1")!))

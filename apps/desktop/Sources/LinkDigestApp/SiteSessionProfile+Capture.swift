@@ -59,12 +59,14 @@ extension SiteSessionProfile {
     platform: .xiaohongshu,
     allowedHostSuffixes: [
       "xiaohongshu.com",
+      "rednote.com",
       "xhslink.com",
       "xhslink.cn",
       "xhscdn.com",
+      "rednotecdn.com",
       "fegine.com",
     ],
-    cookieDomainSuffixes: ["xiaohongshu.com", "xhslink.com"],
+    cookieDomainSuffixes: ["xiaohongshu.com", "rednote.com", "xhslink.com"],
     // web_session 是登录后的主会话 cookie。a1/webId 未登录也会下发，
     // 拿它们判定会让未登录状态被误显示成「已登录」。
     loginCookieGroups: [["web_session"]],

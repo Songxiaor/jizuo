@@ -60,8 +60,26 @@ export type BilibiliStream = {
  * 音轨——DASH 的音视频是分离的 `.m4s`，取视频轨会得到一段没有声音的画面，而
  * 转写要的正是声音。
  */
-export function readBilibiliStreamInMainWorld(): BilibiliStream | null {
+export function readBilibiliStreamInMainWorld(expectedVideoID?: string): BilibiliStream | null {
   try {
+    if (typeof expectedVideoID === "string" && expectedVideoID.length > 0) {
+      const state = (window as unknown as { __INITIAL_STATE__?: Record<string, unknown> }).__INITIAL_STATE__;
+      if (state && typeof state === "object") {
+        const videoData = state.videoData as Record<string, unknown> | undefined;
+        const stateBvid = typeof state.bvid === "string" && state.bvid
+          ? state.bvid
+          : typeof videoData?.bvid === "string" && videoData.bvid
+            ? videoData.bvid
+            : "";
+        const stateAid = state.aid ?? videoData?.aid;
+        if (/^BV[0-9A-Za-z]{10}$/u.test(expectedVideoID) && stateBvid && stateBvid.toUpperCase() !== expectedVideoID.toUpperCase()) {
+          return null;
+        }
+        if (/^av\d+$/iu.test(expectedVideoID) && stateAid !== undefined && String(stateAid) !== expectedVideoID.slice(2)) {
+          return null;
+        }
+      }
+    }
     const info = (window as unknown as { __playinfo__?: Record<string, unknown> }).__playinfo__;
     if (!info || typeof info !== "object") return null;
     const data = (info.data ?? info.result) as Record<string, unknown> | undefined;

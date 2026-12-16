@@ -168,7 +168,7 @@ export function classifyRelayLanding(url: string, title?: string | null): RelayL
   const pageTitle = (title ?? "").toLowerCase();
   const on = (domain: string): boolean => host === domain || host.endsWith(`.${domain}`);
 
-  if (on("xiaohongshu.com") || on("xhslink.com") || on("xhslink.cn")) {
+  if (on("xiaohongshu.com") || on("rednote.com") || on("xhslink.com") || on("xhslink.cn")) {
     if (path.startsWith("/404") || search.includes("error_code") || pageTitle.includes("404") || pageTitle.includes("不见了")) {
       return { blocked: true, reason: "note_unavailable" };
     }

@@ -33,6 +33,7 @@ const DEDICATED_NON_GENERIC_HOSTS = [
   "douyin.com",
   "iesdouyin.com",
   "xiaohongshu.com",
+  "rednote.com",
   "youtube.com",
   "youtu.be",
   "bilibili.com",

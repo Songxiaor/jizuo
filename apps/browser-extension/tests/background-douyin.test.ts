@@ -2228,3 +2228,77 @@ describe("popup excerpt hides internal markers (2026-10-02 头条)", () => {
     expect(readableCharacterCount(text)).toBe([..."9月30日晚，招待会在人民大会堂举行。"].length);
   });
 });
+
+describe("Douyin React Fiber fallback in MAIN world", () => {
+  it("recovers playback URL and metadata from the active video React fiber without __INITIAL_STATE__", async () => {
+    vi.stubGlobal("defineBackground", (factory: unknown) => factory);
+    const {
+      extractDouyinPlaybackFromInitialStateInMainWorld,
+      extractDouyinMetadataWithDiagnosticInMainWorld,
+    } = await import("../src/entrypoints/background");
+    const id = "7672623168414059814";
+    const fiberAweme = {
+      awemeId: id,
+      createTime: 1754985600,
+      authorInfo: { nickname: "ami.moment" },
+      stats: { diggCount: 6129, commentCount: 116, shareCount: 868, collectCount: 3249 },
+      video: {
+        bitRateList: [
+          {
+            bitRate: 1_800_000,
+            isH265: 1,
+            playAddr: [{ src: "//v3-web.douyinvod.com/h265.mp4?token=a" }],
+          },
+          {
+            bitRate: 1_200_000,
+            isH265: 0,
+            playAddr: [{ src: "//v3-web.douyinvod.com/h264.mp4?token=b" }],
+          },
+        ],
+        playAddr: [{ src: "http://www.douyin.com/aweme/v1/play/?video_id=fallback" }],
+      },
+    };
+    const parentEl: Record<string, unknown> = {
+      parentElement: null,
+      __reactFiber$abc: {
+        memoizedProps: {},
+        return: {
+          memoizedProps: { awemeInfo: fiberAweme },
+          return: null,
+        },
+      },
+    };
+    const videoEl = {
+      paused: false,
+      ended: false,
+      getBoundingClientRect: () => ({ width: 800, height: 600 }),
+      parentElement: parentEl,
+    };
+    vi.stubGlobal("document", {
+      getElementById: () => null,
+      querySelectorAll: (selector: string) => (selector === "video" ? [videoEl] : []),
+    });
+
+    const rebuiltPlayback = new Function(
+      `return (${extractDouyinPlaybackFromInitialStateInMainWorld.toString()});`,
+    )() as typeof extractDouyinPlaybackFromInitialStateInMainWorld;
+    const playback = rebuiltPlayback(id);
+    expect(playback).toEqual({
+      ok: true,
+      playbackURL: "https://v3-web.douyinvod.com/h264.mp4?token=b",
+      candidateCount: 3,
+    });
+
+    const rebuiltMeta = new Function(
+      `return (${extractDouyinMetadataWithDiagnosticInMainWorld.toString()});`,
+    )() as typeof extractDouyinMetadataWithDiagnosticInMainWorld;
+    const meta = rebuiltMeta(id);
+    expect(meta.diagnostic.exactHit).toBe(true);
+    expect(meta.diagnostic.rejectCode).toBe("none");
+    expect(meta.metadata).toEqual({
+      author: "ami.moment",
+      publishedAt: new Date(1754985600 * 1000).toISOString(),
+      stats: { likes: "6129", comments: "116", shares: "868", collects: "3249" },
+    });
+  });
+});

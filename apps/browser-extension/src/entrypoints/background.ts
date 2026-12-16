@@ -967,96 +967,249 @@ export function extractDouyinPlaybackFromInitialStateInMainWorld(
     typeof value === "string" && /^\d{8,25}$/u.test(value);
   if (!validID(lockedAwemeId)) return { ok: false };
 
-  type PlayAddr = { url_list?: unknown };
-  type BitRate = { bit_rate?: number; play_addr?: PlayAddr };
-  type Video = { play_addr?: PlayAddr; bit_rate?: BitRate[] };
-  type Aweme = { aweme_id?: string; video?: Video };
-
-  const isAllowedHost = (rawURL: string): boolean => {
+  const normalizeAllowedURL = (rawURL: string): string | null => {
+    const trimmed = rawURL.trim();
+    if (!trimmed || trimmed.length > 8192) return null;
+    const candidate = trimmed.startsWith("//")
+      ? `https:${trimmed}`
+      : trimmed.startsWith("http://")
+        ? `https://${trimmed.slice(7)}`
+        : trimmed;
     try {
-      const url = new URL(rawURL);
-      if (url.protocol !== "https:") return false;
-      if (url.port && url.port !== "443") return false;
+      const url = new URL(candidate);
+      if (url.protocol !== "https:" || url.username || url.password || url.hash) return null;
+      if (url.port && url.port !== "443") return null;
       const host = url.hostname.toLowerCase();
-      if (host === "douyinvod.com" || host.endsWith(".douyinvod.com")) return true;
-      if (host === "douyincdn.com" || host.endsWith(".douyincdn.com")) return true;
-      return (host === "douyin.com" || host === "www.douyin.com")
-        && /^\/aweme\/v1\/(?:web\/)?play\/$/u.test(url.pathname);
+      if (
+        host === "douyinvod.com" || host.endsWith(".douyinvod.com")
+        || host === "douyincdn.com" || host.endsWith(".douyincdn.com")
+        || host === "bytevod.com" || host.endsWith(".bytevod.com")
+        || host === "bytecdn.cn" || host.endsWith(".bytecdn.cn")
+        || host === "snssdk.com" || host.endsWith(".snssdk.com")
+        || host === "amemv.com" || host.endsWith(".amemv.com")
+        || host === "ixigua.com" || host.endsWith(".ixigua.com")
+      ) return url.href;
+      if ((host === "douyin.com" || host === "www.douyin.com") && /^\/aweme\/v1\/(?:web\/)?play\/$/u.test(url.pathname)) {
+        return url.href;
+      }
+      return null;
     } catch {
-      return false;
+      return null;
     }
+  };
+
+  const collectAddressURLs = (address: unknown): string[] => {
+    if (!address) return [];
+    if (typeof address === "string") return [address];
+    if (Array.isArray(address)) {
+      const out: string[] = [];
+      for (const item of address.slice(0, 16)) {
+        if (typeof item === "string") out.push(item);
+        else if (item && typeof item === "object") {
+          const src = (item as Record<string, unknown>).src ?? (item as Record<string, unknown>).url;
+          if (typeof src === "string") out.push(src);
+        }
+      }
+      return out;
+    }
+    if (typeof address === "object") {
+      const record = address as Record<string, unknown>;
+      const list = record.url_list ?? record.urlList;
+      if (Array.isArray(list)) return list.filter((value): value is string => typeof value === "string");
+      if (typeof record.src === "string") return [record.src];
+    }
+    return [];
   };
 
   const extractURLs = (aweme: Record<string, unknown>): string[] => {
-    const video = aweme.video as Video | undefined;
+    const video = aweme.video as Record<string, unknown> | undefined;
     if (!video || typeof video !== "object") return [];
-    const ranked: Array<{ bitrate: number; order: number; urls: string[] }> = [];
+    const ranked: Array<{ h265Penalty: number; bitrate: number; order: number; urls: string[] }> = [];
     let order = 0;
-    if (Array.isArray(video.bit_rate)) {
-      for (const entry of video.bit_rate) {
-        if (!entry || typeof entry !== "object") continue;
-        const item = entry as BitRate;
-        const urls = item.play_addr?.url_list;
-        if (!Array.isArray(urls)) continue;
-        ranked.push({
-          bitrate: typeof item.bit_rate === "number" && Number.isFinite(item.bit_rate) ? item.bit_rate : 0,
-          order: order++,
-          urls: urls.filter((value): value is string => typeof value === "string"),
-        });
-      }
+    const bitRates = Array.isArray(video.bit_rate)
+      ? video.bit_rate
+      : Array.isArray(video.bitRateList)
+        ? video.bitRateList
+        : [];
+    for (const entry of bitRates.slice(0, 64)) {
+      if (!entry || typeof entry !== "object") continue;
+      const item = entry as Record<string, unknown>;
+      const urls = [
+        ...collectAddressURLs(item.play_addr),
+        ...collectAddressURLs(item.playAddr),
+        ...(typeof item.playApi === "string" ? [item.playApi] : []),
+      ];
+      if (urls.length === 0) continue;
+      const rawBitrate = item.bit_rate ?? item.bitRate;
+      const bitrate = typeof rawBitrate === "number" && Number.isFinite(rawBitrate) ? rawBitrate : 0;
+      const isH265Flag = item.is_h265 ?? item.isH265;
+      const h265Penalty = isH265Flag === 1 || isH265Flag === true ? 1 : 0;
+      ranked.push({ h265Penalty, bitrate, order: order++, urls });
     }
-    const fallbackURLs = video.play_addr?.url_list;
-    if (Array.isArray(fallbackURLs)) {
-      ranked.push({
-        bitrate: -1,
-        order,
-        urls: fallbackURLs.filter((value): value is string => typeof value === "string"),
-      });
+    const fallbackURLs = [
+      ...collectAddressURLs(video.play_addr),
+      ...collectAddressURLs(video.playAddr),
+      ...(typeof video.playApi === "string" ? [video.playApi] : []),
+      ...collectAddressURLs(video.playAddrH265),
+    ];
+    if (fallbackURLs.length > 0) {
+      ranked.push({ h265Penalty: 0, bitrate: -1, order: order++, urls: fallbackURLs });
     }
-    ranked.sort((left, right) => right.bitrate - left.bitrate || left.order - right.order);
+    ranked.sort((left, right) =>
+      left.h265Penalty - right.h265Penalty
+      || right.bitrate - left.bitrate
+      || left.order - right.order,
+    );
     return ranked.flatMap((entry) => entry.urls);
   };
 
-  // Try window.__INITIAL_STATE__ (Douyin SSR hydration data)
+  const matchesAweme = (candidate: Record<string, unknown>): boolean => {
+    const id = candidate.aweme_id ?? candidate.awemeId;
+    return typeof id === "string" && id === lockedAwemeId;
+  };
+
+  const tryAweme = (
+    candidate: unknown,
+  ): { ok: true; playbackURL: string; candidateCount: number } | null => {
+    if (!candidate || typeof candidate !== "object") return null;
+    const record = candidate as Record<string, unknown>;
+    if (!matchesAweme(record)) return null;
+    const rawURLs = extractURLs(record);
+    const allowed: string[] = [];
+    for (const raw of rawURLs) {
+      const normalized = normalizeAllowedURL(raw);
+      if (normalized && !allowed.includes(normalized)) allowed.push(normalized);
+    }
+    if (allowed.length > 0) {
+      return { ok: true, playbackURL: allowed[0]!, candidateCount: allowed.length };
+    }
+    return null;
+  };
+
+  // 1. Try window.__INITIAL_STATE__ (Douyin SSR hydration data)
   const state = (globalThis as Record<string, unknown>).__INITIAL_STATE__;
-  if (!state || typeof state !== "object") return { ok: false };
-  const root = state as Record<string, unknown>;
-
-  // Navigate common shapes: itemList[].aweme, awemeDetail, videoDetailPage
-  const candidates: Aweme[] = [];
-
-  // Shape 1: root.itemList
-  if (Array.isArray(root.itemList)) {
-    for (const item of root.itemList) {
-      if (item && typeof item === "object") {
-        const aweme = (item as Record<string, unknown>).aweme;
-        if (aweme && typeof aweme === "object") candidates.push(aweme as Aweme);
+  if (state && typeof state === "object") {
+    const root = state as Record<string, unknown>;
+    const candidates: unknown[] = [];
+    if (Array.isArray(root.itemList)) {
+      for (const item of root.itemList) {
+        if (item && typeof item === "object") {
+          candidates.push((item as Record<string, unknown>).aweme);
+        }
       }
+    }
+    if (root.awemeDetail && typeof root.awemeDetail === "object") candidates.push(root.awemeDetail);
+    if (root.videoDetailPage && typeof root.videoDetailPage === "object") {
+      candidates.push((root.videoDetailPage as Record<string, unknown>).video);
+    }
+    if (root.video && typeof root.video === "object") {
+      candidates.push((root.video as Record<string, unknown>).detail);
+    }
+    for (const candidate of candidates) {
+      const hit = tryAweme(candidate);
+      if (hit) return hit;
     }
   }
 
-  // Shape 2: root.awemeDetail or root.videoDetailPage.video
-  if (root.awemeDetail && typeof root.awemeDetail === "object") {
-    candidates.push(root.awemeDetail as Aweme);
-  }
-  if (root.videoDetailPage && typeof root.videoDetailPage === "object") {
-    const inner = (root.videoDetailPage as Record<string, unknown>).video;
-    if (inner && typeof inner === "object") candidates.push(inner as Aweme);
-  }
-
-  // Shape 3: root.video.detail
-  if (root.video && typeof root.video === "object") {
-    const detail = (root.video as Record<string, unknown>).detail;
-    if (detail && typeof detail === "object") candidates.push(detail as Aweme);
-  }
-
-  for (const candidate of candidates) {
-    if (!candidate || typeof candidate !== "object") continue;
-    if (candidate.aweme_id !== lockedAwemeId) continue;
-    const rawURLs = extractURLs(candidate as Record<string, unknown>);
-    const allowed = [...new Set(rawURLs)].filter(isAllowedHost);
-    if (allowed.length > 0) {
-      return { ok: true, playbackURL: allowed[0]!, candidateCount: allowed.length };
+  // 2. Fallback: read the locked aweme from the active <video>'s React Fiber tree.
+  //    Douyin search/feed modals hydrate the player purely on the client without
+  //    populating window.__INITIAL_STATE__ or RENDER_DATA (verified 2026-12-16).
+  //    Zero network requests, no credentials.
+  if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
+    const videos = Array.from(document.querySelectorAll("video")).slice(0, 12);
+    videos.sort((left, right) => {
+      const playingDiff = Number(!right.paused && !right.ended) - Number(!left.paused && !left.ended);
+      if (playingDiff !== 0) return playingDiff;
+      const lr = typeof left.getBoundingClientRect === "function" ? left.getBoundingClientRect() : { width: 0, height: 0 };
+      const rr = typeof right.getBoundingClientRect === "function" ? right.getBoundingClientRect() : { width: 0, height: 0 };
+      return rr.width * rr.height - lr.width * lr.height;
+    });
+    const skipKeys = new Set([
+      "return", "child", "sibling", "alternate", "stateNode", "_owner", "_store",
+      "_source", "_debugOwner", "ownerDocument", "parentNode", "parentElement",
+      "view", "window", "document", "style", "classList",
+    ]);
+    const seeds: object[] = [];
+    const seenSeeds = new WeakSet<object>();
+    const addSeed = (value: unknown) => {
+      if (!value || typeof value !== "object") return;
+      if (typeof Node !== "undefined" && value instanceof Node) return;
+      if (typeof Window !== "undefined" && value instanceof Window) return;
+      if (seenSeeds.has(value)) return;
+      seenSeeds.add(value);
+      seeds.push(value);
+    };
+    for (const videoEl of videos) {
+      let current: Element | null = videoEl;
+      for (let hops = 0; current && hops < 14; hops += 1) {
+        let keys: string[];
+        try { keys = Object.keys(current); } catch { keys = []; }
+        for (const key of keys) {
+          if (
+            !key.startsWith("__reactFiber$")
+            && !key.startsWith("__reactProps$")
+            && !key.startsWith("__reactInternalInstance$")
+          ) continue;
+          let attached: unknown;
+          try { attached = (current as unknown as Record<string, unknown>)[key]; } catch { continue; }
+          if (!attached || typeof attached !== "object") continue;
+          if (key.startsWith("__reactProps$")) {
+            addSeed(attached);
+          } else {
+            let fiber: Record<string, unknown> | null = attached as Record<string, unknown>;
+            for (let up = 0; fiber && up < 35; up += 1) {
+              addSeed(fiber.memoizedProps);
+              addSeed(fiber.memoizedState);
+              const parent: unknown = fiber.return;
+              fiber = parent && typeof parent === "object" ? parent as Record<string, unknown> : null;
+            }
+          }
+        }
+        current = current.parentElement;
+      }
+    }
+    const seen = new WeakSet<object>();
+    const queue: Array<{ value: object; depth: number }> = seeds.map((value) => ({ value, depth: 0 }));
+    let head = 0;
+    let visited = 0;
+    const maxDepth = 8;
+    const maxNodes = 6_000;
+    while (head < queue.length && visited < maxNodes) {
+      const entry = queue[head++]!;
+      const value = entry.value;
+      if (seen.has(value)) continue;
+      if (typeof Node !== "undefined" && value instanceof Node) continue;
+      if (typeof Window !== "undefined" && value instanceof Window) continue;
+      seen.add(value);
+      visited += 1;
+      const hit = tryAweme(value);
+      if (hit) return hit;
+      if (entry.depth >= maxDepth) continue;
+      if (Array.isArray(value)) {
+        const len = Math.min(value.length, 64);
+        for (let i = 0; i < len; i += 1) {
+          try {
+            const child = value[i];
+            if (child && typeof child === "object" && !seen.has(child)) {
+              queue.push({ value: child, depth: entry.depth + 1 });
+            }
+          } catch { /* ignore getter */ }
+        }
+        continue;
+      }
+      let keys: string[];
+      try { keys = Object.keys(value); } catch { continue; }
+      const len = Math.min(keys.length, 80);
+      for (let i = 0; i < len; i += 1) {
+        const key = keys[i]!;
+        if (skipKeys.has(key)) continue;
+        try {
+          const child = (value as Record<string, unknown>)[key];
+          if (child && typeof child === "object" && !seen.has(child)) {
+            queue.push({ value: child, depth: entry.depth + 1 });
+          }
+        } catch { /* ignore getter */ }
+      }
     }
   }
 
@@ -1164,7 +1317,174 @@ export function extractDouyinMetadataWithDiagnosticInMainWorld(
   parseScript("__INITIAL_STATE__", false);
   parseScript("_ROUTER_DATA", false);
   parseScript("_SSR_HYDRATED_DATA", false);
+  const result: DouyinInitialStateMetadata = {};
+  const absorbCandidate = (candidate: Record<string, unknown>): boolean => {
+    const ownIdentityKeys = ["aweme_id", "awemeId"].filter((key) =>
+      Object.prototype.hasOwnProperty.call(candidate, key),
+    );
+    const candidateMatches = ownIdentityKeys.length > 0
+      && ownIdentityKeys.every((key) => typeof candidate[key] === "string" && candidate[key] === lockedAwemeId);
+    if (!candidateMatches) return false;
+    diagnostic.exactHit = true;
+    const fmt = (value: unknown): string | undefined => {
+      if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return String(value);
+      if (typeof value === "string" && /^\d{1,20}$/u.test(value)) return value;
+      return undefined;
+    };
+    const firstDefined = (source: Record<string, unknown> | undefined, keys: string[]): unknown => {
+      if (!source) return undefined;
+      for (const key of keys) {
+        if (Object.prototype.hasOwnProperty.call(source, key) && source[key] !== undefined) return source[key];
+      }
+      return undefined;
+    };
+    const objectAt = (keys: string[]): Record<string, unknown> | undefined => {
+      const value = firstDefined(candidate, keys);
+      return value && typeof value === "object" ? value as Record<string, unknown> : undefined;
+    };
+    const stats = objectAt(["statistics", "stats"]) as Statistics | undefined;
+    const nickname = firstDefined(
+      objectAt(["author", "authorInfo", "authorUserInfo"]),
+      ["nickname", "nickName"],
+    );
+    if (result.author === undefined && typeof nickname === "string" && nickname.trim()) result.author = nickname.trim();
+    const createTime = firstDefined(candidate, ["create_time", "createTime"]);
+    const unixSeconds = typeof createTime === "number"
+      ? createTime
+      : typeof createTime === "string" && /^\d{1,20}$/u.test(createTime) ? Number(createTime) : NaN;
+    if (Number.isSafeInteger(unixSeconds) && unixSeconds >= 0 && unixSeconds <= 253_402_300_799) {
+      if (result.publishedAt === undefined) result.publishedAt = new Date(unixSeconds * 1_000).toISOString();
+    }
+    if (stats && typeof stats === "object") {
+      const parsed: DouyinEngagementStats = { ...(result.stats ?? {}) };
+      const likes = fmt(firstDefined(stats, ["digg_count", "diggCount"]));
+      const comments = fmt(firstDefined(stats, ["comment_count", "commentCount"]));
+      const shares = fmt(firstDefined(stats, ["share_count", "shareCount"]));
+      const collects = fmt(firstDefined(stats, ["collect_count", "collectCount"]));
+      if (parsed.likes === undefined && likes !== undefined) parsed.likes = likes;
+      if (parsed.comments === undefined && comments !== undefined) parsed.comments = comments;
+      if (parsed.shares === undefined && shares !== undefined) parsed.shares = shares;
+      if (parsed.collects === undefined && collects !== undefined) parsed.collects = collects;
+      if (Object.keys(parsed).length > 0) result.stats = parsed;
+    }
+    // 图文帖（aweme_type 68）的图片：抖音有两种水合形态——顶层 `images`
+    // 或 `image_post_info.images` / `imagePostInfo.images`；每张图的地址是
+    // `url_list` / `urlList`（带签名的 douyinpic CDN）。仅在首次命中时读取。
+    if (result.imageURLs === undefined) {
+      const postInfo = objectAt(["image_post_info", "imagePostInfo"]);
+      const rawImages = firstDefined(candidate, ["images"]) ?? firstDefined(postInfo, ["images"]);
+      if (Array.isArray(rawImages)) {
+        const urls: string[] = [];
+        for (const image of rawImages.slice(0, 30)) {
+          if (!image || typeof image !== "object") continue;
+          const list = firstDefined(image as Record<string, unknown>, ["url_list", "urlList"]);
+          const first = Array.isArray(list)
+            ? list.find((u): u is string => typeof u === "string" && /^https:\/\/[\w.-]*douyinpic\.com\//u.test(u))
+            : undefined;
+          if (first) urls.push(first);
+        }
+        if (urls.length > 0) result.imageURLs = urls;
+      }
+    }
+    return result.author !== undefined && result.stats !== undefined && result.publishedAt !== undefined;
+  };
+
+  const tryReactFiberMetadata = (): void => {
+    if (!pageDocument || typeof pageDocument.querySelectorAll !== "function") return;
+    const videos = Array.from(pageDocument.querySelectorAll("video")).slice(0, 6);
+    if (videos.length === 0) return;
+    const skipKeys = new Set([
+      "return", "child", "sibling", "alternate", "stateNode", "_owner", "_store",
+      "_source", "_debugOwner", "ownerDocument", "parentNode", "parentElement",
+      "view", "window", "document", "style", "classList",
+    ]);
+    const seeds: object[] = [];
+    const seenSeeds = new WeakSet<object>();
+    const addSeed = (value: unknown) => {
+      if (!value || typeof value !== "object") return;
+      if (typeof Node !== "undefined" && value instanceof Node) return;
+      if (typeof Window !== "undefined" && value instanceof Window) return;
+      if (seenSeeds.has(value)) return;
+      seenSeeds.add(value);
+      seeds.push(value);
+    };
+    for (const videoEl of videos) {
+      let current: Element | null = videoEl;
+      for (let hops = 0; current && hops < 14; hops += 1) {
+        let keys: string[];
+        try { keys = Object.keys(current); } catch { keys = []; }
+        for (const key of keys) {
+          if (
+            !key.startsWith("__reactFiber$")
+            && !key.startsWith("__reactProps$")
+            && !key.startsWith("__reactInternalInstance$")
+          ) continue;
+          let attached: unknown;
+          try { attached = (current as unknown as Record<string, unknown>)[key]; } catch { continue; }
+          if (!attached || typeof attached !== "object") continue;
+          if (key.startsWith("__reactProps$")) {
+            addSeed(attached);
+          } else {
+            let fiber: Record<string, unknown> | null = attached as Record<string, unknown>;
+            for (let up = 0; fiber && up < 35; up += 1) {
+              addSeed(fiber.memoizedProps);
+              addSeed(fiber.memoizedState);
+              const parent: unknown = fiber.return;
+              fiber = parent && typeof parent === "object" ? parent as Record<string, unknown> : null;
+            }
+          }
+        }
+        current = current.parentElement;
+      }
+    }
+    if (seeds.length === 0) return;
+    const seen = new WeakSet<object>();
+    const queue: Array<{ value: object; depth: number }> = seeds.map((value) => ({ value, depth: 0 }));
+    let head = 0;
+    let visited = 0;
+    while (head < queue.length && visited < 4_000) {
+      const entry = queue[head++]!;
+      const value = entry.value;
+      if (seen.has(value)) continue;
+      if (typeof Node !== "undefined" && value instanceof Node) continue;
+      if (typeof Window !== "undefined" && value instanceof Window) continue;
+      seen.add(value);
+      visited += 1;
+      if (absorbCandidate(value as Record<string, unknown>)) return;
+      if (entry.depth >= 8) continue;
+      if (Array.isArray(value)) {
+        const len = Math.min(value.length, 64);
+        for (let i = 0; i < len; i += 1) {
+          try {
+            const child = value[i];
+            if (child && typeof child === "object" && !seen.has(child)) {
+              queue.push({ value: child, depth: entry.depth + 1 });
+            }
+          } catch { /* ignore getter */ }
+        }
+        continue;
+      }
+      let keys: string[];
+      try { keys = Object.keys(value); } catch { continue; }
+      const len = Math.min(keys.length, 80);
+      for (let i = 0; i < len; i += 1) {
+        const key = keys[i]!;
+        if (skipKeys.has(key)) continue;
+        try {
+          const child = (value as Record<string, unknown>)[key];
+          if (child && typeof child === "object" && !seen.has(child)) {
+            queue.push({ value: child, depth: entry.depth + 1 });
+          }
+        } catch { /* ignore getter */ }
+      }
+    }
+  };
+
   if (roots.length === 0) {
+    tryReactFiberMetadata();
+    if (diagnostic.exactHit) {
+      return { metadata: Object.keys(result).length > 0 ? result : null, diagnostic };
+    }
     diagnostic.rejectCode = "no_roots";
     return { metadata: null, diagnostic };
   }
@@ -1182,86 +1502,13 @@ export function extractDouyinMetadataWithDiagnosticInMainWorld(
   let dequeued = 0;
   let visited = 0;
   let examinedChildren = 0;
-  const result: DouyinInitialStateMetadata = {};
   while (head < queue.length && dequeued < maxNodes && visited < maxNodes) {
     const entry = queue[head++]!;
     dequeued += 1;
     if (seen.has(entry.value)) continue;
     seen.add(entry.value); visited += 1;
     const candidate = entry.value as Record<string, unknown>;
-    const ownIdentityKeys = ["aweme_id", "awemeId"].filter((key) =>
-      Object.prototype.hasOwnProperty.call(candidate, key),
-    );
-    const candidateMatches = ownIdentityKeys.length > 0
-      && ownIdentityKeys.every((key) => typeof candidate[key] === "string" && candidate[key] === lockedAwemeId);
-    if (candidateMatches) {
-      diagnostic.exactHit = true;
-      const fmt = (value: unknown): string | undefined => {
-        if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return String(value);
-        if (typeof value === "string" && /^\d{1,20}$/u.test(value)) return value;
-        return undefined;
-      };
-      const firstDefined = (source: Record<string, unknown> | undefined, keys: string[]): unknown => {
-        if (!source) return undefined;
-        for (const key of keys) {
-          if (Object.prototype.hasOwnProperty.call(source, key) && source[key] !== undefined) return source[key];
-        }
-        return undefined;
-      };
-      const objectAt = (keys: string[]): Record<string, unknown> | undefined => {
-        const value = firstDefined(candidate, keys);
-        return value && typeof value === "object" ? value as Record<string, unknown> : undefined;
-      };
-      const stats = objectAt(["statistics", "stats"]) as Statistics | undefined;
-      const nickname = firstDefined(
-        objectAt(["author", "authorInfo", "authorUserInfo"]),
-        ["nickname", "nickName"],
-      );
-      if (result.author === undefined && typeof nickname === "string" && nickname.trim()) result.author = nickname.trim();
-      const createTime = firstDefined(candidate, ["create_time", "createTime"]);
-      const unixSeconds = typeof createTime === "number"
-        ? createTime
-        : typeof createTime === "string" && /^\d{1,20}$/u.test(createTime) ? Number(createTime) : NaN;
-      if (Number.isSafeInteger(unixSeconds) && unixSeconds >= 0 && unixSeconds <= 253_402_300_799) {
-        if (result.publishedAt === undefined) result.publishedAt = new Date(unixSeconds * 1_000).toISOString();
-      }
-      if (stats && typeof stats === "object") {
-        const parsed: DouyinEngagementStats = { ...(result.stats ?? {}) };
-        const likes = fmt(firstDefined(stats, ["digg_count", "diggCount"]));
-        const comments = fmt(firstDefined(stats, ["comment_count", "commentCount"]));
-        const shares = fmt(firstDefined(stats, ["share_count", "shareCount"]));
-        const collects = fmt(firstDefined(stats, ["collect_count", "collectCount"]));
-        if (parsed.likes === undefined && likes !== undefined) parsed.likes = likes;
-        if (parsed.comments === undefined && comments !== undefined) parsed.comments = comments;
-        if (parsed.shares === undefined && shares !== undefined) parsed.shares = shares;
-        if (parsed.collects === undefined && collects !== undefined) parsed.collects = collects;
-        if (Object.keys(parsed).length > 0) result.stats = parsed;
-      }
-      // 图文帖（aweme_type 68）的图片：抖音有两种水合形态——顶层 `images`
-      // 或 `image_post_info.images` / `imagePostInfo.images`；每张图的地址是
-      // `url_list` / `urlList`（带签名的 douyinpic CDN）。仅在首次命中时读取。
-      if (result.imageURLs === undefined) {
-        const postInfo = objectAt(["image_post_info", "imagePostInfo"]);
-        const rawImages = firstDefined(candidate, ["images"]) ?? firstDefined(postInfo, ["images"]);
-        if (Array.isArray(rawImages)) {
-          const urls: string[] = [];
-          for (const image of rawImages.slice(0, 30)) {
-            if (!image || typeof image !== "object") continue;
-            const list = firstDefined(image as Record<string, unknown>, ["url_list", "urlList"]);
-            const first = Array.isArray(list)
-              ? list.find((u): u is string => typeof u === "string" && /^https:\/\/[\w.-]*douyinpic\.com\//u.test(u))
-              : undefined;
-            if (first) urls.push(first);
-          }
-          if (urls.length > 0) result.imageURLs = urls;
-        }
-      }
-      // A complete exact item is the only useful result from this traversal.
-      // Stop before walking unrelated state so the larger safety budget does
-      // not add work on the common successful path. Images are read in this same
-      // hit above, so they need not gate the break (video posts never have them).
-      if (result.author !== undefined && result.stats !== undefined && result.publishedAt !== undefined) break;
-    }
+    if (absorbCandidate(candidate)) break;
     if (entry.depth >= maxDepth) {
       if (diagnostic.limitCode === "none") diagnostic.limitCode = "depth_limit";
       continue;
@@ -1295,6 +1542,7 @@ export function extractDouyinMetadataWithDiagnosticInMainWorld(
       }
     }
   }
+  if (!diagnostic.exactHit) tryReactFiberMetadata();
   if (!diagnostic.exactHit) diagnostic.rejectCode = "no_exact_item";
   return { metadata: Object.keys(result).length > 0 ? result : null, diagnostic };
 }
@@ -1587,6 +1835,7 @@ async function upgradeBrowserSessionMedia(
         target: { tabId, frameIds: [0] },
         world: "MAIN",
         func: readBilibiliStreamInMainWorld,
+        args: [videoID],
       });
       const stream = results[0]?.result as
         | ReturnType<typeof readBilibiliStreamInMainWorld>

@@ -43,7 +43,7 @@ enum ProfileImportPlatform: String, CaseIterable, Identifiable {
     if Self.host(host, ["douyin.com", "m.douyin.com", "iesdouyin.com", "www.iesdouyin.com"]) {
       if isDouyinAuthorPath(path) { return .douyin }
     }
-    if Self.host(host, ["xiaohongshu.com", "m.xiaohongshu.com"]), isXiaohongshuProfilePath(path) {
+    if Self.host(host, ["xiaohongshu.com", "m.xiaohongshu.com", "rednote.com", "m.rednote.com"]), isXiaohongshuProfilePath(path) {
       return .xiaohongshu
     }
     if Self.host(host, ["x.com", "twitter.com", "mobile.twitter.com", "m.twitter.com"]), isXProfilePath(path) {
@@ -118,7 +118,7 @@ enum ProfileImportPlatform: String, CaseIterable, Identifiable {
        douyinWork(path) != nil {
       return .douyin
     }
-    if Self.host(host, ["xiaohongshu.com", "m.xiaohongshu.com"]), xiaohongshuWorkID(path) != nil {
+    if Self.host(host, ["xiaohongshu.com", "m.xiaohongshu.com", "rednote.com", "m.rednote.com"]), xiaohongshuWorkID(path) != nil {
       return .xiaohongshu
     }
     if Self.host(host, ["x.com", "twitter.com", "mobile.twitter.com", "m.twitter.com"]),

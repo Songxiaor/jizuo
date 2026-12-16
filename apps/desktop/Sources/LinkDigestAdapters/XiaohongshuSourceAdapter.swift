@@ -141,6 +141,11 @@ public struct XiaohongshuSourceAdapter: SourceAdapting, Sendable {
     noteID: String?,
     method: String
   ) -> CapturedDocument? {
+    let pathLower = page.url.path.lowercased()
+    if pathLower == "/login" || pathLower.hasPrefix("/login/")
+      || pathLower == "/website-login" || pathLower.hasPrefix("/website-login/") {
+      return nil
+    }
     let timestamp = ISO8601DateFormatter().string(from: now())
     // 分享链接的 xsec_token 是有时效的签名，不该跟着落库；有 noteID 时收成干净的笔记地址。
     let storedURL = noteID.map { "https://www.xiaohongshu.com/explore/\($0)" } ?? page.url.absoluteString
@@ -197,16 +202,24 @@ public struct XiaohongshuSourceAdapter: SourceAdapting, Sendable {
       text: text,
       completeness: "best_effort",
       capturedAt: timestamp,
-      sourceLabel: "手动链接（小红书笔记）"
+      sourceLabel: "手动链接（小红书笔记）",
+      media: parsed.videoURL.map { videoURL in
+        CaptureMedia(
+          platform: "xiaohongshu",
+          videoURL: videoURL.absoluteString,
+          coverURL: parsed.imageURL?.absoluteString,
+          author: parsed.author
+        )
+      }
     )
   }
 }
 
 public enum XiaohongshuURL {
-  /// 短链 `xhslink.com` / `xhslink.cn` 也算：手机分享现在常用 `.cn`。
-  /// 它们 302 到 `xiaohongshu.com`，分享链接常带 `xsec_token`。
-  private static let claimHosts = ["xiaohongshu.com", "xhslink.com", "xhslink.cn"]
-  private static let sessionHosts = ["xiaohongshu.com"]
+  /// 短链 `xhslink.com` / `xhslink.cn` 及国际主站 `rednote.com` 也算。
+  /// 它们 302 到 `xiaohongshu.com` / `rednote.com`，分享链接常带 `xsec_token`。
+  private static let claimHosts = ["xiaohongshu.com", "rednote.com", "xhslink.com", "xhslink.cn"]
+  private static let sessionHosts = ["xiaohongshu.com", "rednote.com"]
   private static let shortLinkHosts = ["xhslink.com", "xhslink.cn"]
 
   public static func matches(_ url: URL) -> Bool {
@@ -281,6 +294,7 @@ public enum XiaohongshuPageParser {
     public let author: String?
     public let description: String
     public let imageURL: URL?
+    public let videoURL: URL?
   }
 
   public struct NoteDetail: Sendable, Equatable {
@@ -322,10 +336,10 @@ public enum XiaohongshuPageParser {
     // 标题去尾正则要求前置分隔符，裸「小红书」清不掉，于是它看着还挺像回事。
     guard !isSiteBoilerplate(title: ogTitle, description: ogDescription) else { return nil }
     let rawTitle = ogTitle ?? ""
-    // 去掉「 - 小红书」这类站点后缀。
+    // 去掉「 - 小红书」「 - rednote」这类站点后缀。
     let title = rawTitle
       .replacingOccurrences(
-        of: #"[_\-—|]\s*(小红书|xiaohongshu|RED)\s*$"#,
+        of: #"[_\-—|]\s*(小红书|xiaohongshu|rednote|RED)\s*$"#,
         with: "",
         options: [.regularExpression, .caseInsensitive]
       )
@@ -337,14 +351,15 @@ public enum XiaohongshuPageParser {
       title: title,
       author: metaContent(html: html, property: "og:xhs:note_user_nickname"),
       description: ogDescription,
-      imageURL: noteImageURL(html: html)
+      imageURL: noteImageURL(html: html),
+      videoURL: metaContent(html: html, property: "og:video").flatMap(acceptedImageURL)
     )
   }
 
   public static func parseInitialState(html: String, noteID: String?) -> NoteDetail? {
     guard let raw = extractInitialStateObject(from: html) else { return nil }
     guard raw.utf8.count <= initialStateByteLimit else { return nil }
-    let sanitized = raw.replacingOccurrences(of: ":undefined", with: ":null")
+    let sanitized = sanitizeInitialStateJSON(raw)
     guard let data = sanitized.data(using: .utf8),
           let json = try? JSONSerialization.jsonObject(with: data),
           let root = json as? [String: Any]
@@ -366,7 +381,7 @@ public enum XiaohongshuPageParser {
     // Some video notes expose only the page's own cover metadata.
     if images.isEmpty, let cover = noteImageURL(html: html) { images = [cover] }
     let tags = tagNames(from: note["tagList"] as? [Any] ?? [])
-    let type = jsonString(note["type"])?.lowercased()
+    let type = (jsonString(note["type"]) ?? jsonString(note["noteType"]))?.lowercased()
     let publishedAt = jsonInt64(note["time"]).map(iso8601UTCMilliseconds(fromMilliseconds:))
 
     guard !title.isEmpty || !desc.isEmpty || !images.isEmpty else { return nil }
@@ -388,37 +403,152 @@ public enum XiaohongshuPageParser {
     )
   }
 
-  /// 页面状态里的视频流：h264 优先（本机播放和转写最稳），h265、av1 兜底。
-  /// 直链只认小红书自家 CDN，和扩展 `readXiaohongshuVideoStreamInMainWorld` 同一规则。
+  /// 页面状态里的视频流：先兼容旧版 `video.media.stream.{h264,h265,av1}`，再解析新版
+  /// `video.mediaV2`（JSON 字符串或字典，使用 `EF4`/`EF5` 与 `master_url`/`backup_urls`），
+  /// 优先完整音画 MP4 并跳过无音轨的 fmp4 分段。直链只认小红书/Rednote 自家 CDN。
   private static func videoStream(from note: [String: Any]) -> VideoStream? {
-    let video = note["video"] as? [String: Any]
-    let media = video?["media"] as? [String: Any]
-    guard let stream = media?["stream"] as? [String: Any] else { return nil }
-    let capaDuration = jsonInt64((video?["capa"] as? [String: Any])?["duration"]).map(Double.init)
-    for codec in ["h264", "h265", "av1"] {
-      guard let entries = stream[codec] as? [Any] else { continue }
-      // 每档取第一个可用地址（主地址优先，备用地址兜底）；后面的档位当作较低画质的备选。
+    guard let video = note["video"] as? [String: Any] else { return nil }
+    let capaDuration = jsonInt64((video["capa"] as? [String: Any])?["duration"]).map(Double.init)
+
+    func collectURLs(from entry: [String: Any]) -> [URL] {
       var urls: [URL] = []
-      var entryDuration: Double?
-      for raw in entries.prefix(4) {
-        guard let entry = raw as? [String: Any] else { continue }
-        let candidates = [jsonString(entry["masterUrl"])]
-          + (entry["backupUrls"] as? [Any] ?? []).prefix(8).map(jsonString)
-        if let url = candidates.lazy.compactMap({ $0.flatMap(acceptedImageURL) }).first, !urls.contains(url) {
+      let master = jsonString(entry["masterUrl"]) ?? jsonString(entry["master_url"])
+      let backups = (entry["backupUrls"] as? [Any] ?? entry["backup_urls"] as? [Any] ?? [])
+        .prefix(8)
+        .map(jsonString)
+      for raw in ([master] + backups).compactMap({ $0 }) {
+        let normalized = raw.hasPrefix("//") ? "https:\(raw)" : raw
+        if let url = acceptedImageURL(normalized), !urls.contains(url) {
           urls.append(url)
         }
-        if entryDuration == nil, let ms = jsonInt64(entry["duration"]), ms > 0 { entryDuration = Double(ms) / 1_000 }
       }
-      guard let primary = urls.first else { continue }
-      let duration = [capaDuration, entryDuration].compactMap { $0 }.first { $0 > 0 }
-      return VideoStream(url: primary, fallbackURLs: Array(urls.dropFirst()), durationSeconds: duration)
+      return urls
     }
-    return nil
+
+    let legacyStream = (video["media"] as? [String: Any])?["stream"] as? [String: Any]
+    if let legacyStream {
+      for codec in ["h264", "h265", "av1"] {
+        guard let entries = legacyStream[codec] as? [Any] else { continue }
+        var urls: [URL] = []
+        var entryDuration: Double?
+        for raw in entries.prefix(4) {
+          guard let entry = raw as? [String: Any] else { continue }
+          if let first = collectURLs(from: entry).first, !urls.contains(first) {
+            urls.append(first)
+          }
+          if entryDuration == nil, let ms = jsonInt64(entry["duration"]), ms > 0 {
+            entryDuration = Double(ms) / 1_000
+          }
+        }
+        guard let primary = urls.first else { continue }
+        let duration = [capaDuration, entryDuration].compactMap { $0 }.first { $0 > 0 }
+        return VideoStream(url: primary, fallbackURLs: Array(urls.dropFirst()), durationSeconds: duration)
+      }
+    }
+
+    var v2Stream: [String: Any]?
+    if let rawString = video["mediaV2"] as? String,
+       rawString.utf8.count <= 2 * 1_024 * 1_024,
+       let data = rawString.data(using: .utf8),
+       let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+      v2Stream = parsed["stream"] as? [String: Any]
+    } else if let mediaV2 = video["mediaV2"] as? [String: Any] {
+      v2Stream = mediaV2["stream"] as? [String: Any]
+    }
+
+    let candidateMaps = [v2Stream, legacyStream].compactMap { $0 }
+    struct RankedEntry {
+      let formatScore: Int
+      let codecScore: Int
+      let resolutionScore: Int64
+      let bitrateScore: Int64
+      let order: Int
+      let urls: [URL]
+      let durationSeconds: Double?
+    }
+    var ranked: [RankedEntry] = []
+    var order = 0
+    let preferredKeys = ["EF4", "h264", "h265", "av1", "EF6", "EF7", "EF5"]
+    for streamMap in candidateMaps {
+      let extraKeys = streamMap.keys.filter { !preferredKeys.contains($0) }.sorted()
+      for key in preferredKeys + extraKeys {
+        guard let entries = streamMap[key] as? [Any] else { continue }
+        for raw in entries.prefix(8) {
+          guard let entry = raw as? [String: Any] else { continue }
+          let urls = collectURLs(from: entry)
+          guard let primary = urls.first else { continue }
+          let format = jsonString(entry["format"])?.lowercased() ?? ""
+          let audioCodec = (jsonString(entry["audio_codec"]) ?? jsonString(entry["audioCodec"]) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+          let videoCodec = (jsonString(entry["video_codec"]) ?? jsonString(entry["videoCodec"]) ?? key).lowercased()
+          let pathLower = primary.path.lowercased()
+          let isFmp4 = format == "fmp4" || pathLower.hasSuffix(".m4s")
+          if isFmp4 && audioCodec.isEmpty { continue }
+          let formatScore: Int
+          if format == "mp4" && !audioCodec.isEmpty {
+            formatScore = 3
+          } else if format == "mp4" || pathLower.hasSuffix(".mp4") {
+            formatScore = 2
+          } else if isFmp4 {
+            formatScore = 0
+          } else {
+            formatScore = 1
+          }
+          let codecScore: Int
+          if videoCodec.contains("264") || videoCodec.contains("avc") || key == "EF4" {
+            codecScore = 2
+          } else if videoCodec.contains("265") || videoCodec.contains("hevc") || videoCodec.contains("hvc") {
+            codecScore = 1
+          } else {
+            codecScore = 0
+          }
+          let width = jsonInt64(entry["width"]) ?? 0
+          let height = jsonInt64(entry["height"]) ?? 0
+          let resolutionScore = max(width, height)
+          let bitrateScore = jsonInt64(entry["video_bitrate"])
+            ?? jsonInt64(entry["videoBitrate"])
+            ?? jsonInt64(entry["avg_bitrate"])
+            ?? jsonInt64(entry["avgBitrate"])
+            ?? jsonInt64(entry["size"])
+            ?? 0
+          let entryDuration = jsonInt64(entry["duration"]).flatMap { $0 > 0 ? Double($0) / 1_000 : nil }
+          ranked.append(
+            RankedEntry(
+              formatScore: formatScore,
+              codecScore: codecScore,
+              resolutionScore: resolutionScore,
+              bitrateScore: bitrateScore,
+              order: order,
+              urls: urls,
+              durationSeconds: entryDuration
+            )
+          )
+          order += 1
+        }
+      }
+    }
+    ranked.sort { lhs, rhs in
+      if lhs.formatScore != rhs.formatScore { return lhs.formatScore > rhs.formatScore }
+      if lhs.codecScore != rhs.codecScore { return lhs.codecScore > rhs.codecScore }
+      if lhs.resolutionScore != rhs.resolutionScore { return lhs.resolutionScore > rhs.resolutionScore }
+      if lhs.bitrateScore != rhs.bitrateScore { return lhs.bitrateScore > rhs.bitrateScore }
+      return lhs.order < rhs.order
+    }
+    guard let best = ranked.first, let primary = best.urls.first else { return nil }
+    var fallbacks: [URL] = Array(best.urls.dropFirst())
+    for item in ranked.dropFirst() {
+      for url in item.urls where url != primary && !fallbacks.contains(url) {
+        fallbacks.append(url)
+      }
+    }
+    let duration = [capaDuration, best.durationSeconds].compactMap { $0 }.first { $0 > 0 }
+    return VideoStream(url: primary, fallbackURLs: fallbacks, durationSeconds: duration)
   }
 
   /// 站点自称。标题去掉分隔符后缀后若正好是其中之一，说明拿到的是外壳。
   static let siteNames: Set<String> = [
-    "小红书", "小红书 - 你的生活指南", "你的生活指南", "xiaohongshu", "red",
+    "小红书", "小红书 - 你的生活指南", "你的生活指南", "xiaohongshu", "rednote", "red",
+    "log in - rednote", "log in - rednote - share, connect, love",
   ]
 
   /// 登录墙外壳的固定文案特征。
@@ -428,6 +558,7 @@ public enum XiaohongshuPageParser {
   private static let boilerplateMarkers = [
     "你的生活指南", "标记我的生活", "全世界的好东西", "3亿人的生活经验",
     "更多有趣内容尽在小红书", "下载小红书",
+    "Join rednote and connect with people from around the world",
   ]
 
   static func isSiteBoilerplate(title: String?, description: String) -> Bool {
@@ -653,6 +784,166 @@ public enum XiaohongshuPageParser {
     return object.isEmpty ? nil : object
   }
 
+  /// 将 `window.__INITIAL_STATE__` 中的非 JSON JavaScript 字面量（`undefined`、
+  /// `new Set([...])`、`new Map(...)`、`new Date(...)`、`NaN`/`Infinity`）在双引号字符串
+  /// 之外安全替换为合法 JSON，不破坏正文中的普通文本。
+  /// 2026-12-16 实测：小红书/Rednote 服务端在 `translate.originalCommentIds` 写入
+  /// `new Set([])`，导致原有仅替换 `:undefined` 的逻辑使全站 SSR 状态解析失败。
+  static func sanitizeInitialStateJSON(_ raw: String) -> String {
+    let bytes = Array(raw.utf8)
+    let count = bytes.count
+    var out: [UInt8] = []
+    out.reserveCapacity(count)
+
+    func isPrevBoundary(_ index: Int) -> Bool {
+      if index == 0 { return true }
+      switch bytes[index - 1] {
+      case UInt8(ascii: ":"), UInt8(ascii: ","), UInt8(ascii: "["),
+           UInt8(ascii: " "), UInt8(ascii: "\t"), UInt8(ascii: "\r"), UInt8(ascii: "\n"):
+        return true
+      default:
+        return false
+      }
+    }
+
+    func isNextBoundary(_ index: Int) -> Bool {
+      if index >= count { return true }
+      switch bytes[index] {
+      case UInt8(ascii: ","), UInt8(ascii: "}"), UInt8(ascii: "]"),
+           UInt8(ascii: " "), UInt8(ascii: "\t"), UInt8(ascii: "\r"), UInt8(ascii: "\n"):
+        return true
+      default:
+        return false
+      }
+    }
+
+    func matches(_ literal: [UInt8], at index: Int) -> Bool {
+      guard index + literal.count <= count else { return false }
+      for offset in 0..<literal.count where bytes[index + offset] != literal[offset] {
+        return false
+      }
+      return true
+    }
+
+    func findClosingParen(from openParen: Int) -> Int? {
+      var cursor = openParen + 1
+      var depth = 1
+      var inString = false
+      while cursor < count && depth > 0 {
+        let byte = bytes[cursor]
+        if inString {
+          if byte == UInt8(ascii: "\\") {
+            cursor += 2
+            continue
+          }
+          if byte == UInt8(ascii: "\"") {
+            inString = false
+          }
+        } else {
+          if byte == UInt8(ascii: "\"") {
+            inString = true
+          } else if byte == UInt8(ascii: "(") {
+            depth += 1
+          } else if byte == UInt8(ascii: ")") {
+            depth -= 1
+            if depth == 0 { return cursor }
+          }
+        }
+        cursor += 1
+      }
+      return nil
+    }
+
+    let undefinedLit = Array("undefined".utf8)
+    let nanLit = Array("NaN".utf8)
+    let infinityLit = Array("Infinity".utf8)
+    let negInfinityLit = Array("-Infinity".utf8)
+    let newSetLit = Array("new Set(".utf8)
+    let newMapLit = Array("new Map(".utf8)
+    let newDateLit = Array("new Date(".utf8)
+    let nullBytes = Array("null".utf8)
+    let emptyArrayBytes = Array("[]".utf8)
+    let emptyObjectBytes = Array("{}".utf8)
+
+    var index = 0
+    var inString = false
+    while index < count {
+      let byte = bytes[index]
+      if inString {
+        out.append(byte)
+        if byte == UInt8(ascii: "\\"), index + 1 < count {
+          out.append(bytes[index + 1])
+          index += 2
+          continue
+        }
+        if byte == UInt8(ascii: "\"") {
+          inString = false
+        }
+        index += 1
+        continue
+      }
+
+      if byte == UInt8(ascii: "\"") {
+        inString = true
+        out.append(byte)
+        index += 1
+        continue
+      }
+
+      if isPrevBoundary(index) {
+        if matches(undefinedLit, at: index), isNextBoundary(index + undefinedLit.count) {
+          out.append(contentsOf: nullBytes)
+          index += undefinedLit.count
+          continue
+        }
+        if matches(nanLit, at: index), isNextBoundary(index + nanLit.count) {
+          out.append(contentsOf: nullBytes)
+          index += nanLit.count
+          continue
+        }
+        if matches(negInfinityLit, at: index), isNextBoundary(index + negInfinityLit.count) {
+          out.append(contentsOf: nullBytes)
+          index += negInfinityLit.count
+          continue
+        }
+        if matches(infinityLit, at: index), isNextBoundary(index + infinityLit.count) {
+          out.append(contentsOf: nullBytes)
+          index += infinityLit.count
+          continue
+        }
+        if matches(newSetLit, at: index),
+           let close = findClosingParen(from: index + newSetLit.count - 1) {
+          let innerStart = index + newSetLit.count
+          let inner = String(decoding: bytes[innerStart..<close], as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+          if inner.hasPrefix("[") && inner.hasSuffix("]") {
+            out.append(contentsOf: sanitizeInitialStateJSON(inner).utf8)
+          } else {
+            out.append(contentsOf: emptyArrayBytes)
+          }
+          index = close + 1
+          continue
+        }
+        if matches(newMapLit, at: index),
+           let close = findClosingParen(from: index + newMapLit.count - 1) {
+          out.append(contentsOf: emptyObjectBytes)
+          index = close + 1
+          continue
+        }
+        if matches(newDateLit, at: index),
+           let close = findClosingParen(from: index + newDateLit.count - 1) {
+          out.append(contentsOf: nullBytes)
+          index = close + 1
+          continue
+        }
+      }
+
+      out.append(byte)
+      index += 1
+    }
+    return String(decoding: out, as: UTF8.self)
+  }
+
   private static func resolveNoteID(
     requested: String?,
     noteRoot: [String: Any]?,
@@ -711,6 +1002,7 @@ public enum XiaohongshuPageParser {
           url.password == nil,
           let host = url.host?.lowercased(),
           host == "xhscdn.com" || host.hasSuffix(".xhscdn.com")
+            || host == "rednotecdn.com" || host.hasSuffix(".rednotecdn.com")
     else { return nil }
     return url
   }
@@ -739,7 +1031,7 @@ public enum XiaohongshuPageParser {
   private static func strippedSiteSuffix(_ title: String) -> String {
     title
       .replacingOccurrences(
-        of: #"[_\-—|]\s*(小红书|xiaohongshu|RED)\s*$"#,
+        of: #"[_\-—|]\s*(小红书|xiaohongshu|rednote|RED)\s*$"#,
         with: "",
         options: [.regularExpression, .caseInsensitive]
       )

@@ -189,7 +189,7 @@ export function normalizeNativeResponse(value: unknown, expectedRequestId: strin
 
 const LIVE_HOSTS: Record<LiveRecordingMessage["platform"], (url: URL) => boolean> = {
   douyin: (url) => url.hostname.toLowerCase() === "live.douyin.com",
-  xiaohongshu: (url) => /(^|\.)xiaohongshu\.com$/u.test(url.hostname.toLowerCase()),
+  xiaohongshu: (url) => /(^|\.)(?:xiaohongshu|rednote)\.com$/u.test(url.hostname.toLowerCase()),
   generic: (url) => url.protocol === "https:" && url.hostname.trim().length > 0,
 };
 

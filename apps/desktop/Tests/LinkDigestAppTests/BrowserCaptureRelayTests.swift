@@ -317,6 +317,62 @@ final class BrowserCaptureRelayTests: XCTestCase {
     _ = try await task.value
   }
 
+  func testLauncherPrefersRunningAndRecentlyActiveBrowserOverIdleChrome() throws {
+    let root = FileManager.default.temporaryDirectory
+      .appendingPathComponent("linkdigest-launcher-\(UUID().uuidString)", isDirectory: true)
+    let apps = root.appendingPathComponent("Applications", isDirectory: true)
+    try FileManager.default.createDirectory(at: apps, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    for browser in [BrowserSupportBrowser.chrome, BrowserSupportBrowser.aside] {
+      try FileManager.default.createDirectory(
+        at: apps.appendingPathComponent("\(browser.appBundleName).app", isDirectory: true),
+        withIntermediateDirectories: true
+      )
+      let manifestDir = root.appendingPathComponent(browser.nativeMessagingRelativePath, isDirectory: true)
+      try FileManager.default.createDirectory(at: manifestDir, withIntermediateDirectories: true)
+      try Data("{}".utf8).write(
+        to: manifestDir.appendingPathComponent(BrowserCaptureLauncher.nativeHostManifestName)
+      )
+    }
+
+    let runningAside = BrowserCaptureLauncher(
+      homeRoot: root,
+      applicationRoots: [apps],
+      open: { _, _ in true },
+      forcedBrowser: nil,
+      runningBundleNames: { ["Aside"] },
+      lastActivity: { $0 == .aside ? Date(timeIntervalSince1970: 2_000) : nil }
+    )
+    XCTAssertEqual(runningAside.availableBrowser(), .aside)
+
+    let bothRunningRecentAside = BrowserCaptureLauncher(
+      homeRoot: root,
+      applicationRoots: [apps],
+      open: { _, _ in true },
+      forcedBrowser: nil,
+      runningBundleNames: { ["Google Chrome", "Aside"] },
+      lastActivity: { browser in
+        switch browser {
+        case .aside: Date(timeIntervalSince1970: 3_000)
+        case .chrome: Date(timeIntervalSince1970: 1_000)
+        default: nil
+        }
+      }
+    )
+    XCTAssertEqual(bothRunningRecentAside.availableBrowser(), .aside)
+
+    let neitherRunningFallbackOrder = BrowserCaptureLauncher(
+      homeRoot: root,
+      applicationRoots: [apps],
+      open: { _, _ in true },
+      forcedBrowser: nil,
+      runningBundleNames: { [] },
+      lastActivity: { _ in nil }
+    )
+    XCTAssertEqual(neitherRunningFallbackOrder.availableBrowser(), .chrome)
+  }
+
 }
 
 /// 测试里从闭包改一个计数：Sendable 只要求线程安全，不要求不可变。

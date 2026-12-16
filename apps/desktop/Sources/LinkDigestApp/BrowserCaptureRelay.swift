@@ -18,19 +18,55 @@ struct BrowserCaptureLauncher: Sendable {
   let open: Opener
   /// 测试用：跳过「本机装没装」的探测，直接指定一台浏览器。
   let forcedBrowser: BrowserSupportBrowser?
+  /// 当前正在运行的浏览器 `.app` 包名（不含 `.app`），用于优先发给正在运行中的浏览器。
+  let runningBundleNames: @Sendable () -> Set<String>
+  /// 每个浏览器最近一次与原生通道通信或送达的时间，避免在未运行 Chrome 与运行中 Aside 之间选错。
+  let lastActivity: @Sendable (BrowserSupportBrowser) -> Date?
+
+  init(
+    homeRoot: URL,
+    applicationRoots: [URL],
+    open: @escaping Opener,
+    forcedBrowser: BrowserSupportBrowser?,
+    runningBundleNames: @escaping @Sendable () -> Set<String> = { [] },
+    lastActivity: @escaping @Sendable (BrowserSupportBrowser) -> Date? = { _ in nil }
+  ) {
+    self.homeRoot = homeRoot
+    self.applicationRoots = applicationRoots
+    self.open = open
+    self.forcedBrowser = forcedBrowser
+    self.runningBundleNames = runningBundleNames
+    self.lastActivity = lastActivity
+  }
 
   static let nativeHostManifestName = "com.syc.linkdigest.v01.json"
 
-  /// ego 是用户日常用的浏览器，优先选它；没有就退回 Chrome。顺序固定，不看谁跑过，
-  /// 免得同一个人在不同机器上得到不同的「临时标签落在哪个浏览器」。
+  /// 同等条件下的默认先后顺序；真正选择时会优先运行中且最近与扩展连通的浏览器，
+  /// 避免本机装了不常用的 Chrome 时把代抓标签扔进离线浏览器导致 90 秒超时。
   static let preferenceOrder: [BrowserSupportBrowser] = [.ego, .chrome, .aside]
 
   func availableBrowser() -> BrowserSupportBrowser? {
     if let forcedBrowser { return forcedBrowser }
-    return Self.preferenceOrder.first { browser in
+    let installed = Self.preferenceOrder.filter { browser in
       browser.isApplicationPresent(in: applicationRoots)
         && nativeMessagingManifestPresent(for: browser)
     }
+    guard installed.count > 1 else { return installed.first }
+    let running = Set(runningBundleNames().map { $0.lowercased() })
+    let ranked = installed.enumerated().sorted { lhs, rhs in
+      let leftRunning = running.contains(lhs.element.appBundleName.lowercased())
+      let rightRunning = running.contains(rhs.element.appBundleName.lowercased())
+      if leftRunning != rightRunning { return leftRunning }
+      let leftActivity = lastActivity(lhs.element)
+      let rightActivity = lastActivity(rhs.element)
+      switch (leftActivity, rightActivity) {
+      case let (left?, right?) where left != right: return left > right
+      case (_?, nil): return true
+      case (nil, _?): return false
+      default: return lhs.offset < rhs.offset
+      }
+    }
+    return ranked.first?.element
   }
 
   /// 只判断「清单文件在不在」。清单指向的可执行文件失联由设置页负责修复，
@@ -67,7 +103,23 @@ struct BrowserCaptureLauncher: Sendable {
         }
       }.value
     },
-    forcedBrowser: nil
+    forcedBrowser: nil,
+    runningBundleNames: {
+      var names = Set<String>()
+      for app in NSWorkspace.shared.runningApplications {
+        if let bundle = app.bundleURL?.deletingPathExtension().lastPathComponent, !bundle.isEmpty {
+          names.insert(bundle)
+        }
+        if let localized = app.localizedName, !localized.isEmpty {
+          names.insert(localized)
+        }
+      }
+      return names
+    },
+    lastActivity: { browser in
+      let log = BrowserDeliveryLog.standard()
+      return [log.lastContact(for: browser), log.lastDelivery(for: browser)].compactMap { $0 }.max()
+    }
   )
 
   static func stub(

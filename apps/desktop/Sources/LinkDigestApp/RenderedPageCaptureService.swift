@@ -248,7 +248,7 @@ enum RenderedPageCapturePolicy {
     let host = url.host?.lowercased() ?? ""
     func on(_ domain: String) -> Bool { host == domain || host.hasSuffix(".\(domain)") }
     let adapterHosts = [
-      "douyin.com", "iesdouyin.com", "xiaohongshu.com", "xhslink.com", "xhslink.cn",
+      "douyin.com", "iesdouyin.com", "xiaohongshu.com", "rednote.com", "xhslink.com", "xhslink.cn",
       "bilibili.com", "b23.tv", "github.com", "mp.weixin.qq.com",
       "x.com", "twitter.com",
     ]

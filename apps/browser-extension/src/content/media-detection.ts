@@ -107,7 +107,7 @@ export function detectMediaInPage(documentLike: Document = document): MediaDescr
       if (host === "x.com" || host.endsWith(".x.com") || host === "twitter.com" || host.endsWith(".twitter.com")) return "x";
       if (host === "youtube.com" || host.endsWith(".youtube.com") || host === "youtu.be") return "youtube";
       if (host === "mp.weixin.qq.com") return "wechat";
-      if (host === "xiaohongshu.com" || host.endsWith(".xiaohongshu.com")) return "xiaohongshu";
+      if (host === "xiaohongshu.com" || host.endsWith(".xiaohongshu.com") || host === "rednote.com" || host.endsWith(".rednote.com")) return "xiaohongshu";
       if (host === "douyin.com" || host.endsWith(".douyin.com") || host === "iesdouyin.com" || host.endsWith(".iesdouyin.com")) return "douyin";
       if (host === "bilibili.com" || host.endsWith(".bilibili.com")) return "bilibili";
       if (host === "github.com" || host.endsWith(".github.com")) return "github";

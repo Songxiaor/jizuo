@@ -210,6 +210,12 @@ enum RemotePlaybackAsset {
       || host == "bilibili.com" || host.hasSuffix(".bilibili.com") {
       return "https://www.bilibili.com/"
     }
+    if host == "xhscdn.com" || host.hasSuffix(".xhscdn.com") {
+      return "https://www.xiaohongshu.com/"
+    }
+    if host == "rednotecdn.com" || host.hasSuffix(".rednotecdn.com") {
+      return "https://www.rednote.com/"
+    }
     return nil
   }
 
@@ -1782,6 +1788,8 @@ struct HistorySessionMediaUnavailableCard: View {
   let phase: SessionMediaPlaybackController.RefreshPhase
   /// 已发起的刷新次数；大于 1 表示在被反复重启，而不是单次请求慢。
   var refreshAttempts: Int = 1
+  /// 该平台是否支持事后重新取播放地址；小红书等带访问码的平台不支持，不再显示必然失败的刷新按钮。
+  var canRefresh: Bool = true
   let onRefresh: () -> Void
   @State private var showsTechnicalDetails = false
 
@@ -1821,7 +1829,9 @@ struct HistorySessionMediaUnavailableCard: View {
         HistorySessionMediaPresentation.technicalDetailsTitle,
         isExpanded: $showsTechnicalDetails
       ) {
-        Text(HistorySessionMediaPresentation.explanation)
+        Text(canRefresh
+          ? HistorySessionMediaPresentation.explanation
+          : HistorySessionMediaPresentation.nonRefreshableExplanation)
           .themedFont(.caption)
           .foregroundStyle(.secondary)
           .fixedSize(horizontal: false, vertical: true)
@@ -1852,9 +1862,13 @@ struct HistorySessionMediaUnavailableCard: View {
       Image(systemName: "play.rectangle")
         .foregroundStyle(appTheme.secondaryText)
       VStack(alignment: .leading, spacing: DesignTokens.Space.xxs) {
-        Text(HistorySessionMediaPresentation.title)
+        Text(canRefresh
+          ? HistorySessionMediaPresentation.title
+          : HistorySessionMediaPresentation.nonRefreshableTitle)
           .themedFont(.callout, weight: .medium)
-        Text(HistorySessionMediaPresentation.compactSummary)
+        Text(canRefresh
+          ? HistorySessionMediaPresentation.compactSummary
+          : HistorySessionMediaPresentation.nonRefreshableSummary)
           .themedFont(.caption)
           .foregroundStyle(.secondary)
           .fixedSize(horizontal: false, vertical: true)
@@ -1864,20 +1878,27 @@ struct HistorySessionMediaUnavailableCard: View {
 
   private var actionRow: some View {
     HStack(spacing: DesignTokens.Space.md) {
-      if case .refreshing = phase {
-        ProgressView().controlSize(.small)
+      if canRefresh {
+        if case .refreshing = phase {
+          ProgressView().controlSize(.small)
+        } else {
+          // 重新获取会真的发一次网络请求，不该长得像「继续」这种无害主按钮；
+          // 降到次级样式，仍比「回到原页面」重一档，顺序上还是这一步在先。
+          Button(HistorySessionMediaPresentation.refreshActionTitle, action: onRefresh)
+            .buttonStyle(.appNormal)
+            .accessibilityIdentifier("history-video-session-refresh")
+            .accessibilityLabel(HistorySessionMediaPresentation.refreshActionTitle)
+        }
+        Button(HistorySessionMediaPresentation.openSourceActionTitle, action: openSource)
+          .buttonStyle(.appQuiet)
+          .accessibilityIdentifier("history-video-session-open-source")
+          .accessibilityLabel(HistorySessionMediaPresentation.openSourceActionTitle)
       } else {
-        // 重新获取会真的发一次网络请求，不该长得像「继续」这种无害主按钮；
-        // 降到次级样式，仍比「回到原页面」重一档，顺序上还是这一步在先。
-        Button(HistorySessionMediaPresentation.refreshActionTitle, action: onRefresh)
+        Button(HistorySessionMediaPresentation.openSourceActionTitle, action: openSource)
           .buttonStyle(.appNormal)
-          .accessibilityIdentifier("history-video-session-refresh")
-          .accessibilityLabel(HistorySessionMediaPresentation.refreshActionTitle)
+          .accessibilityIdentifier("history-video-session-open-source")
+          .accessibilityLabel(HistorySessionMediaPresentation.openSourceActionTitle)
       }
-      Button(HistorySessionMediaPresentation.openSourceActionTitle, action: openSource)
-        .buttonStyle(.appQuiet)
-        .accessibilityIdentifier("history-video-session-open-source")
-        .accessibilityLabel(HistorySessionMediaPresentation.openSourceActionTitle)
     }
     .themedFont(.callout, weight: .medium)
     .controlSize(.small)

@@ -6338,16 +6338,21 @@ private struct HistoryDetailView: View, Equatable {
             isDouyinImagePost: isDouyinImagePostCapture,
             legacyPlatformHint: latestSourceSnapshot?.platform ?? detail.snapshots.last?.platform
           ) {
+            let sessionPlatform = latestSourceSnapshot?.platform ?? detail.snapshots.last?.platform
             HistorySessionMediaUnavailableCard(
               sourceURL: sourceURL,
               phase: sessionMediaPlayback.activeTaskID == detail.task.id
                 ? sessionMediaPlayback.phase
                 : .idle,
               refreshAttempts: sessionMediaPlayback.refreshAttempts,
+              canRefresh: SessionMediaRefreshService.canRefresh(
+                platform: sessionPlatform,
+                sourceURL: sourceURL
+              ),
               onRefresh: {
                 sessionMediaPlayback.requestRefresh(
                   taskID: detail.task.id,
-                  platform: latestSourceSnapshot?.platform ?? detail.snapshots.last?.platform,
+                  platform: sessionPlatform,
                   sourceURL: sourceURL,
                   author: sourceFrontmatter.author
                 )

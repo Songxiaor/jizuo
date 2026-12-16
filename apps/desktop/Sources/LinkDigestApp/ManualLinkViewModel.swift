@@ -1611,14 +1611,25 @@ final class ManualLinkViewModel: ObservableObject {
         completedCaptureIDs.removeValue(forKey: evicted)
         captureDownloadStatuses.removeValue(forKey: evicted)
       }
+      let relayedMedia: CaptureMedia? = {
+        guard case let .v2(envelope) = relayedEnvelope else { return nil }
+        return CurrentCaptureMediaPreview.favoriteMedia(envelope.media)
+      }()
+      let mediaToDownload = document.media ?? relayedMedia
+      let mediaPageURL: String = {
+        if case let .v2(envelope) = relayedEnvelope, !envelope.media.pageURL.isEmpty {
+          return envelope.media.pageURL
+        }
+        return document.url
+      }()
       completedCaptureIDs[value] = accepted.taskID
-      captureDownloadStatuses[value] = downloadsVideo ? (document.media == nil ? "no_media_found" : "unavailable") : "not_requested"
+      captureDownloadStatuses[value] = downloadsVideo ? (mediaToDownload == nil ? "no_media_found" : "unavailable") : "not_requested"
       markClipboardURLHandled(value)
       // Signed media URLs must be downloaded in the same flow; never stored for later.
-      if downloadsVideo, let media = document.media, let onMediaCaptured {
+      if downloadsVideo, let media = mediaToDownload, let onMediaCaptured {
         // Pass page URL so CDN downloads can set a public Referer (no cookies).
         captureDownloadStatuses[value] = "downloading"
-        await onMediaCaptured(media, accepted.taskID, accepted.snapshotID, document.url)
+        await onMediaCaptured(media, accepted.taskID, accepted.snapshotID, mediaPageURL)
         let stored = try? history?.detail(taskID: accepted.taskID).media
         captureDownloadStatuses[value] = stored?.snapshotID == accepted.snapshotID ? "completed" : "failed"
         // 批量/AI 加入的条目不走「新内容自动处理」，这里单独把落地的视频交给本机转写队列。

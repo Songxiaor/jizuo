@@ -207,7 +207,7 @@ public enum BrowserCaptureJobMatching {
       }
       return nil
     }
-    if on("xiaohongshu.com") {
+    if on("xiaohongshu.com") || on("rednote.com") {
       if parts.count >= 2, ["explore", "item", "discovery"].contains(parts[0].lowercased()) {
         let id = parts[0].lowercased() == "discovery" && parts.count >= 3 ? parts[2] : parts[1]
         return id.isEmpty ? nil : "xiaohongshu:\(id)"

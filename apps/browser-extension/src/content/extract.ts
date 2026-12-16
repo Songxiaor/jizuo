@@ -946,7 +946,10 @@ function xiaohongshuNoteImages(scope: ParentNode, baseHref: string): string[] {
       if (url.protocol === "http:") url.protocol = "https:";
       if (url.protocol !== "https:") return "";
       const host = url.hostname.toLowerCase();
-      if (host !== "xhscdn.com" && !host.endsWith(".xhscdn.com")) return "";
+      if (
+        host !== "xhscdn.com" && !host.endsWith(".xhscdn.com")
+        && host !== "rednotecdn.com" && !host.endsWith(".rednotecdn.com")
+      ) return "";
       if (host.startsWith("sns-avatar")) return "";
       if (url.pathname.includes("/comment/")) return "";
       return url.href;
@@ -1003,7 +1006,7 @@ export function extractXiaohongshuPage(documentLike: Document): ExtractedPage {
     || note.querySelector("#detail-title, .title")?.textContent?.trim()
     || resolveTitle(documentLike);
   const title = (rawTitle || "")
-    .replace(/[_\-—|]\s*(小红书|xiaohongshu|RED).*$/iu, "")
+    .replace(/[_\-—|]\s*(小红书|xiaohongshu|rednote|RED).*$/iu, "")
     .trim() || "小红书笔记";
   const author =
     meta.author
@@ -2022,7 +2025,11 @@ export function captureQualityIssue(
   if ((host === "zhihu.com" || host.endsWith(".zhihu.com")) && url.pathname.startsWith("/account/unhuman")) {
     return "CAPTURE_SECURITY_CHALLENGE";
   }
-  if ((host === "xiaohongshu.com" || host.endsWith(".xiaohongshu.com")) && /^\/(?:404|website-login)/u.test(url.pathname)) {
+  if (
+    (host === "xiaohongshu.com" || host.endsWith(".xiaohongshu.com")
+      || host === "rednote.com" || host.endsWith(".rednote.com"))
+    && /^\/(?:404|website-login)/u.test(url.pathname)
+  ) {
     return "CAPTURE_PAGE_LOAD_FAILED";
   }
 

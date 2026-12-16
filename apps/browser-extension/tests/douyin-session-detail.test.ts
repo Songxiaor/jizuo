@@ -92,6 +92,46 @@ describe("Douyin MAIN-world session detail fallback", () => {
     expect(frame.remove).toHaveBeenCalled();
   });
 
+  it("falls back to same-origin XMLHttpRequest when page fetch returns a 200 HTML shell", async () => {
+    stubLocation();
+    const pageFetch = vi.fn().mockResolvedValue(new Response("<!DOCTYPE html><html></html>", { status: 200 }));
+    vi.stubGlobal("fetch", pageFetch);
+    const opened: Array<{ method: string; url: string; withCredentials: boolean }> = [];
+    class FakeXHR {
+      status = 200;
+      responseURL = `https://www.douyin.com/aweme/v1/web/aweme/detail/?aweme_id=${awemeId}`;
+      responseText = JSON.stringify(detailPayload());
+      withCredentials = false;
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      onabort: (() => void) | null = null;
+      private method = "";
+      private url = "";
+      open(method: string, url: string) {
+        this.method = method;
+        this.url = url;
+      }
+      setRequestHeader() { /* noop */ }
+      getResponseHeader() { return null; }
+      abort() { this.onabort?.(); }
+      send() {
+        opened.push({ method: this.method, url: this.url, withCredentials: this.withCredentials });
+        queueMicrotask(() => this.onload?.());
+      }
+    }
+    vi.stubGlobal("XMLHttpRequest", FakeXHR);
+
+    await expect(fetchDouyinSessionDetailInMainWorld(awemeId)).resolves.toEqual({
+      ok: true,
+      playbackURL: highURL,
+      candidateCount: 2,
+    });
+    expect(pageFetch).toHaveBeenCalledTimes(1);
+    expect(opened).toHaveLength(1);
+    expect(opened[0]).toMatchObject({ method: "GET", withCredentials: true });
+    expect(opened[0]!.url).toContain(`aweme_id=${awemeId}`);
+  });
+
   it("aborts after five seconds and returns no error detail", async () => {
     vi.useFakeTimers();
     stubLocation();
@@ -295,6 +335,11 @@ describe("Douyin playback URL allowlist", () => {
     "https://v3.douyinvod.com/a.mp4?token=temporary",
     "https://douyincdn.com/a.mp4",
     "https://cdn.douyincdn.com/a.mp4",
+    "https://v26.bytevod.com/a.mp4",
+    "https://cdn.bytecdn.cn/a.mp4",
+    "https://v1.snssdk.com/a.mp4",
+    "https://v1.amemv.com/a.mp4",
+    "https://v1.ixigua.com/a.mp4",
     "https://www.douyin.com/aweme/v1/play/?video_id=1",
     "https://douyin.com/aweme/v1/web/play/?video_id=1",
   ])("allows %s", (url) => expect(isAllowedDouyinPlaybackURL(url)).toBe(true));

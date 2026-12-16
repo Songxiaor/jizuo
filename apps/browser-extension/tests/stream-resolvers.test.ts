@@ -83,6 +83,73 @@ describe("Xiaohongshu video stream resolver", () => {
     stubWindow(xhsState({ type: "video", video: { media: { stream: { h264: [{ masterUrl: "https://sns-video-v2.xhscdn.com/a.mp4" }] } } } }));
     expect(readXiaohongshuVideoStreamInMainWorld("6a3ad0fb0000000006031e3b")).toBeNull();
   });
+
+  it("parses mediaV2 JSON strings, prefers complete mp4 EF4 over video-only fmp4 EF5, and accepts rednotecdn.com", () => {
+    const mediaV2 = JSON.stringify({
+      stream: {
+        EF5: [{
+          format: "fmp4",
+          video_codec: "hevc",
+          width: 1080,
+          height: 1920,
+          video_bitrate: 3_000_000,
+          master_url: "http://sns-v14.rednotecdn.com/stream/video-only.m4s?sign=xyz&t=6a68c2f0",
+        }],
+        EF4: [
+          {
+            format: "mp4",
+            video_codec: "h264",
+            audio_codec: "aac",
+            width: 720,
+            height: 1280,
+            video_bitrate: 900_000,
+            master_url: "http://sns-v14.rednotecdn.com/stream/720p_259.mp4?sign=a&t=6a68c2f0",
+            backup_urls: ["http://sns-bak-v1.rednotecdn.com/stream/720p_259.mp4"],
+            duration: 41_000,
+            size: 3_200_000,
+          },
+          {
+            format: "mp4",
+            video_codec: "h264",
+            audio_codec: "aac",
+            width: 1080,
+            height: 1920,
+            video_bitrate: 2_100_000,
+            master_url: "http://sns-v14.rednotecdn.com/stream/1080p_268.mp4?sign=b&t=6a68c2f0",
+            backup_urls: [
+              "http://sns-bak-v1.rednotecdn.com/stream/1080p_268.mp4",
+              "https://evil.example.com/fake.mp4",
+            ],
+            duration: 41_000,
+            size: 8_400_000,
+          },
+        ],
+      },
+    });
+    stubWindow({
+      __INITIAL_STATE__: {
+        note: {
+          noteDetailMap: {
+            _rawValue: {
+              "6b1c0ea0000000001100ce56": {
+                note: {
+                  noteType: "video",
+                  video: { capa: { duration: 41 }, media: { stream: {} }, mediaV2 },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+
+    const stream = readXiaohongshuVideoStreamInMainWorld("6b1c0ea0000000001100ce56");
+
+    expect(stream?.url).toBe("https://sns-v14.rednotecdn.com/stream/1080p_268.mp4?sign=b&t=6a68c2f0");
+    expect(stream?.backupURLs).toEqual(["https://sns-bak-v1.rednotecdn.com/stream/1080p_268.mp4"]);
+    expect(stream?.durationSeconds).toBe(41);
+    expect(stream?.sizeBytes).toBe(8_400_000);
+  });
 });
 
 describe("Bilibili stream resolver", () => {
@@ -182,6 +249,20 @@ describe("Bilibili stream resolver", () => {
 
     stubWindow({});
     expect(readBilibiliStreamInMainWorld()).toBeNull();
+  });
+
+  it("rejects stale __playinfo__ when __INITIAL_STATE__.bvid does not match expectedVideoID", () => {
+    stubWindow({
+      __INITIAL_STATE__: { bvid: "BV1OLDVIDEO1" },
+      __playinfo__: {
+        data: {
+          durl: [{ url: "https://upos-sz-mirrorcos.bilivideo.com/old.mp4" }],
+        },
+      },
+    });
+
+    expect(readBilibiliStreamInMainWorld("BV1NEWVIDEO2")).toBeNull();
+    expect(readBilibiliStreamInMainWorld("BV1OLDVIDEO1")?.url).toBe("https://upos-sz-mirrorcos.bilivideo.com/old.mp4");
   });
 });
 

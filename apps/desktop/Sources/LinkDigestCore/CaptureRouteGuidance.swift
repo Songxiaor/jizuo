@@ -11,7 +11,7 @@ public enum CaptureRouteGuidance {
     let host = url.host?.lowercased() ?? ""
     func on(_ domain: String) -> Bool { host == domain || host.hasSuffix(".\(domain)") }
     if on("zhihu.com") { return .zhihu }
-    if on("xiaohongshu.com") || on("xhslink.com") || on("xhslink.cn") { return .xiaohongshu }
+    if on("xiaohongshu.com") || on("rednote.com") || on("xhslink.com") || on("xhslink.cn") { return .xiaohongshu }
     if on("douyin.com") || on("iesdouyin.com") { return .douyin }
     return nil
   }

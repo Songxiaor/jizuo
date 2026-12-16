@@ -91,7 +91,7 @@ export function commentPlatformForURL(rawURL: string): CommentPlatform | undefin
   if (on("bilibili.com") && /\/video\//u.test(path)) return "bilibili";
   if (on("zhihu.com") && (/\/answer\/\d+/u.test(path) || (host === "zhuanlan.zhihu.com" && /^\/p\/\d+/u.test(path)))) return "zhihu";
   if (on("douyin.com") && (/\/video\/\d+/u.test(path) || /\/note\/\d+/u.test(path) || url.searchParams.has("modal_id"))) return "douyin";
-  if (on("xiaohongshu.com") && /\/(?:explore|discovery\/item)\/[0-9a-f]+/iu.test(path)) return "xiaohongshu";
+  if ((on("xiaohongshu.com") || on("rednote.com")) && /\/(?:explore|discovery\/item)\/[0-9a-f]+/iu.test(path)) return "xiaohongshu";
   return undefined;
 }
 

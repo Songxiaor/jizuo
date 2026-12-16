@@ -25,6 +25,7 @@ describe("capture platform recognition", () => {
     ["https://www.bilibili.com/video/BV1xx411c7mD", "bilibili"],
     ["https://b23.tv/AbCdEf", "bilibili"],
     ["https://www.xiaohongshu.com/explore/6512a1b2c3d4e5f6a7b8c9d0", "xiaohongshu"],
+    ["https://www.rednote.com/discovery/item/6b1c0ea0000000001100ce56", "xiaohongshu"],
     ["https://xhslink.com/AbCdEf", "xiaohongshu"],
     ["https://xhslink.cn/o/5SGH7HyxwIk", "xiaohongshu"],
     ["https://example.com/article", "generic"],
@@ -57,6 +58,8 @@ describe("capture platform recognition", () => {
   it("resolves a Xiaohongshu note id only for a concrete note surface", () => {
     expect(xiaohongshuNoteID("https://www.xiaohongshu.com/explore/6512a1b2c3d4e5f6a7b8c9d0")).toBe("6512a1b2c3d4e5f6a7b8c9d0");
     expect(xiaohongshuNoteID("https://www.xiaohongshu.com/discovery/item/6512a1b2c3d4e5f6a7b8c9d0")).toBe("6512a1b2c3d4e5f6a7b8c9d0");
+    expect(xiaohongshuNoteID("https://www.rednote.com/discovery/item/6b1c0ea0000000001100ce56")).toBe("6b1c0ea0000000001100ce56");
+    expect(isXiaohongshuNoteURL("https://www.rednote.com/discovery/item/6b1c0ea0000000001100ce56")).toBe(true);
     expect(xiaohongshuNoteID("https://www.xiaohongshu.com/")).toBeUndefined();
     expect(isXiaohongshuNoteURL("https://www.xiaohongshu.com/explore/6512a1b2c3d4e5f6a7b8c9d0")).toBe(true);
     expect(isXiaohongshuNoteURL("https://www.xiaohongshu.com/user/profile/123")).toBe(false);

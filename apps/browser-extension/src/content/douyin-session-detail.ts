@@ -80,13 +80,26 @@ export async function fetchDouyinSessionDetailInMainWorld(
       if (url.protocol !== "https:" || url.username || url.password || url.hash) return false;
       if (url.port && url.port !== "443") return false;
       const host = url.hostname.toLowerCase();
-      if (host === "douyinvod.com" || host.endsWith(".douyinvod.com")) return true;
-      if (host === "douyincdn.com" || host.endsWith(".douyincdn.com")) return true;
+      if (
+        host === "douyinvod.com" || host.endsWith(".douyinvod.com")
+        || host === "douyincdn.com" || host.endsWith(".douyincdn.com")
+        || host === "bytevod.com" || host.endsWith(".bytevod.com")
+        || host === "bytecdn.cn" || host.endsWith(".bytecdn.cn")
+        || host === "snssdk.com" || host.endsWith(".snssdk.com")
+        || host === "amemv.com" || host.endsWith(".amemv.com")
+        || host === "ixigua.com" || host.endsWith(".ixigua.com")
+      ) return true;
       return (host === "douyin.com" || host === "www.douyin.com")
         && /^\/aweme\/v1\/(?:web\/)?play\/$/u.test(url.pathname);
     } catch {
       return false;
     }
+  };
+  const normalizeCandidateURL = (rawURL: string): string => {
+    const trimmed = rawURL.trim();
+    if (trimmed.startsWith("//")) return `https:${trimmed}`;
+    if (trimmed.startsWith("http://")) return `https://${trimmed.slice(7)}`;
+    return trimmed;
   };
   const safeBlockedHost = (rawURL: string): string | undefined => {
     try {
@@ -116,12 +129,11 @@ export async function fetchDouyinSessionDetailInMainWorld(
     endpoint.searchParams.set("device_platform", "webapp");
     endpoint.searchParams.set("version_name", "23.5.0");
     endpoint.searchParams.set("os_name", "mac");
-    // 两条路，按顺序试（2026-09-28 实测）：
-    // 1. 页面自己的 fetch。抖音的 SDK 改写了它，会给详情请求补上签名参数；现在不带签名的
-    //    请求一律 403。但它只给凭据模式为 include 的请求签名——写 same-origin 会得到 200 空响应，
-    //    再加 mode: "same-origin" 更会被它直接拒成 "Failed to fetch"。地址是同源的，
-    //    "include" 带的也只是抖音自己的 Cookie；redirect: "error" 保证不会被带去别的站。
-    // 2. 同源 about:blank iframe 里没被改写的 fetch（原来的唯一做法），签名要求放松时仍可用。
+    // 三条路，按顺序试：
+    // 1. 页面自己的 fetch（同源签名，redirect 设为 error）。
+    // 2. 页面自己的同源 XMLHttpRequest（2026-12-16 实测：抖音改版后 fetch 偶发返回
+    //    200 HTML 壳，但页面 SDK 仍会给同源 XHR 补签名并返回完整 aweme_detail JSON）。
+    // 3. 同源 about:blank iframe 里没被改写的 fetch，签名要求放松时仍可用。
     let pageFetch: typeof fetch | undefined;
     try {
       pageFetch = typeof globalThis.fetch === "function" ? globalThis.fetch.bind(globalThis) : undefined;
@@ -141,7 +153,10 @@ export async function fetchDouyinSessionDetailInMainWorld(
     } catch {
       // Keep only the page fetch when the helper iframe cannot be created.
     }
-    const attempts: Array<{ run: typeof fetch; init: RequestInit }> = [];
+    type FetchAttempt =
+      | { kind: "fetch"; run: typeof fetch; init: RequestInit }
+      | { kind: "xhr" };
+    const attempts: FetchAttempt[] = [];
     const baseInit: RequestInit = {
       method: "GET",
       headers: { Accept: "application/json, text/plain, */*" },
@@ -149,80 +164,179 @@ export async function fetchDouyinSessionDetailInMainWorld(
       cache: "no-store",
       signal: controller.signal,
     };
-    if (pageFetch) attempts.push({ run: pageFetch, init: { ...baseInit, credentials: "include" } });
+    if (pageFetch) attempts.push({ kind: "fetch", run: pageFetch, init: { ...baseInit, credentials: "include" } });
+    if (typeof XMLHttpRequest === "function") attempts.push({ kind: "xhr" });
     if (pristineFetch) {
-      attempts.push({ run: pristineFetch, init: { ...baseInit, credentials: "same-origin", mode: "same-origin" } });
+      attempts.push({ kind: "fetch", run: pristineFetch, init: { ...baseInit, credentials: "same-origin", mode: "same-origin" } });
     }
 
+    const readViaXHR = (): Promise<
+      { ok: true; bytes: Uint8Array } | { ok: false; failure: DouyinSessionDetailFailure; fatal?: boolean }
+    > =>
+      new Promise((resolve) => {
+        if (controller.signal.aborted) {
+          resolve({ ok: false, failure: failure("main_fetch_timeout") });
+          return;
+        }
+        let settled = false;
+        const finish = (
+          outcome: { ok: true; bytes: Uint8Array } | { ok: false; failure: DouyinSessionDetailFailure; fatal?: boolean },
+        ) => {
+          if (settled) return;
+          settled = true;
+          controller.signal.removeEventListener("abort", onAbort);
+          resolve(outcome);
+        };
+        let xhr: XMLHttpRequest;
+        try {
+          xhr = new XMLHttpRequest();
+        } catch {
+          finish({ ok: false, failure: failure("main_fetch_network") });
+          return;
+        }
+        const onAbort = () => {
+          try { xhr.abort(); } catch { /* ignore */ }
+          finish({ ok: false, failure: failure("main_fetch_timeout") });
+        };
+        controller.signal.addEventListener("abort", onAbort, { once: true });
+        xhr.onload = () => {
+          if (currentURLState() !== "ok") {
+            finish({ ok: false, failure: failure("id_before_after"), fatal: true });
+            return;
+          }
+          if (xhr.responseURL) {
+            try {
+              if (new URL(xhr.responseURL).origin !== location.origin) {
+                finish({ ok: false, failure: failure("main_fetch_network") });
+                return;
+              }
+            } catch {
+              finish({ ok: false, failure: failure("main_fetch_network") });
+              return;
+            }
+          }
+          if (xhr.status !== 200) {
+            finish({ ok: false, failure: failure(xhr.status === 403 ? "http_403" : xhr.status === 429 ? "http_429" : "http_other") });
+            return;
+          }
+          const declaredLength = xhr.getResponseHeader("content-length");
+          if (declaredLength !== null) {
+            if (!/^\d+$/u.test(declaredLength)) {
+              finish({ ok: false, failure: failure("body_unavailable"), fatal: true });
+              return;
+            }
+            if (Number(declaredLength) > maximumBodyBytes) {
+              finish({ ok: false, failure: failure("body_too_large"), fatal: true });
+              return;
+            }
+          }
+          const rawText = typeof xhr.responseText === "string" ? xhr.responseText : "";
+          if (rawText.length === 0) {
+            finish({ ok: false, failure: failure("body_unavailable") });
+            return;
+          }
+          const encoded = new TextEncoder().encode(rawText);
+          if (encoded.byteLength > maximumBodyBytes) {
+            finish({ ok: false, failure: failure("body_too_large"), fatal: true });
+            return;
+          }
+          finish({ ok: true, bytes: encoded });
+        };
+        xhr.onerror = () => finish({ ok: false, failure: failure(controller.signal.aborted ? "main_fetch_timeout" : "main_fetch_network") });
+        xhr.onabort = () => finish({ ok: false, failure: failure(controller.signal.aborted ? "main_fetch_timeout" : "main_fetch_network") });
+        try {
+          xhr.open("GET", `${endpoint.pathname}${endpoint.search}`, true);
+          xhr.withCredentials = true;
+          xhr.setRequestHeader("Accept", "application/json, text/plain, */*");
+          xhr.send();
+        } catch {
+          finish({ ok: false, failure: failure(controller.signal.aborted ? "main_fetch_timeout" : "main_fetch_network") });
+        }
+      });
+
     let lastFailure: DouyinSessionDetailFailure = failure("main_fetch_network");
-    let body: { bytes: Uint8Array[]; byteCount: number } | undefined;
+    let payload: Record<string, unknown> | undefined;
     for (const attempt of attempts) {
       if (controller.signal.aborted) break;
-      let response: Response;
-      try {
-        response = await attempt.run(endpoint.href, attempt.init);
-      } catch {
-        lastFailure = failure(controller.signal.aborted ? "main_fetch_timeout" : "main_fetch_network");
-        continue;
+      let bytes: Uint8Array;
+      if (attempt.kind === "xhr") {
+        const xhrResult = await readViaXHR();
+        if (!xhrResult.ok) {
+          if (xhrResult.fatal) return xhrResult.failure;
+          lastFailure = xhrResult.failure;
+          continue;
+        }
+        bytes = xhrResult.bytes;
+      } else {
+        let response: Response;
+        try {
+          response = await attempt.run(endpoint.href, attempt.init);
+        } catch {
+          lastFailure = failure(controller.signal.aborted ? "main_fetch_timeout" : "main_fetch_network");
+          continue;
+        }
+        if (currentURLState() !== "ok") return failure("id_before_after");
+        if (response.status !== 200) {
+          lastFailure = failure(response.status === 403 ? "http_403" : response.status === 429 ? "http_429" : "http_other");
+          continue;
+        }
+        const declaredLength = response.headers.get("content-length");
+        if (declaredLength !== null) {
+          if (!/^\d+$/u.test(declaredLength)) return failure("body_unavailable");
+          if (Number(declaredLength) > maximumBodyBytes) return failure("body_too_large");
+        }
+        const reader = response.body?.getReader();
+        if (!reader) {
+          lastFailure = failure("body_unavailable");
+          continue;
+        }
+        const chunks: Uint8Array[] = [];
+        let count = 0;
+        try {
+          while (true) {
+            const next = await reader.read();
+            if (next.done) break;
+            count += next.value.byteLength;
+            if (count > maximumBodyBytes) {
+              await reader.cancel();
+              return failure("body_too_large");
+            }
+            chunks.push(next.value);
+          }
+        } catch {
+          lastFailure = failure(controller.signal.aborted ? "main_fetch_timeout" : "body_unavailable");
+          continue;
+        }
+        // 200 空响应就是没签上名，换下一条路。
+        if (count === 0) {
+          lastFailure = failure("body_unavailable");
+          continue;
+        }
+        bytes = new Uint8Array(count);
+        let offset = 0;
+        for (const chunk of chunks) {
+          bytes.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
       }
       if (currentURLState() !== "ok") return failure("id_before_after");
-      if (response.status !== 200) {
-        lastFailure = failure(response.status === 403 ? "http_403" : response.status === 429 ? "http_429" : "http_other");
-        continue;
-      }
-      const declaredLength = response.headers.get("content-length");
-      if (declaredLength !== null) {
-        if (!/^\d+$/u.test(declaredLength)) return failure("body_unavailable");
-        if (Number(declaredLength) > maximumBodyBytes) return failure("body_too_large");
-      }
-      const reader = response.body?.getReader();
-      if (!reader) {
-        lastFailure = failure("body_unavailable");
-        continue;
-      }
-      const chunks: Uint8Array[] = [];
-      let count = 0;
+      let parsed: unknown;
       try {
-        while (true) {
-          const next = await reader.read();
-          if (next.done) break;
-          count += next.value.byteLength;
-          if (count > maximumBodyBytes) {
-            await reader.cancel();
-            return failure("body_too_large");
-          }
-          chunks.push(next.value);
-        }
+        parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
       } catch {
-        lastFailure = failure(controller.signal.aborted ? "main_fetch_timeout" : "body_unavailable");
+        // 200 返回 HTML 壳或非 JSON（如未签名的页面壳），换下一条路重试。
+        lastFailure = failure("json_invalid");
         continue;
       }
-      // 200 空响应就是没签上名，换下一条路。
-      if (count === 0) {
-        lastFailure = failure("body_unavailable");
+      if (!parsed || typeof parsed !== "object") {
+        lastFailure = failure("json_invalid");
         continue;
       }
-      body = { bytes: chunks, byteCount: count };
+      payload = parsed as Record<string, unknown>;
       break;
     }
-    if (!body) return lastFailure;
-    const chunks = body.bytes;
-    const byteCount = body.byteCount;
-    if (currentURLState() !== "ok") return failure("id_before_after");
-    const bytes = new Uint8Array(byteCount);
-    let offset = 0;
-    for (const chunk of chunks) {
-      bytes.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-    let payload: unknown;
-    try {
-      payload = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-    } catch {
-      return failure("json_invalid");
-    }
-    if (!payload || typeof payload !== "object") return failure("json_invalid");
-    const root = payload as Record<string, unknown>;
+    if (!payload) return lastFailure;
+    const root = payload;
     if (root.status_code !== undefined && root.status_code !== 0) return failure("api_status");
     const data = root.data && typeof root.data === "object"
       ? root.data as Record<string, unknown>
@@ -272,7 +386,7 @@ export async function fetchDouyinSessionDetailInMainWorld(
     const rawURLs = ranked.flatMap((entry) => entry.urls);
     if (rawURLs.length === 0) return failure("no_candidates");
     if (rawURLs.length > maximumCandidates) return failure("candidate_limit");
-    const uniqueAllowed = [...new Set(rawURLs)].filter(allowedPlaybackURL);
+    const uniqueAllowed = [...new Set(rawURLs.map(normalizeCandidateURL))].filter(allowedPlaybackURL);
     if (uniqueAllowed.length === 0) {
       const blockedHost = rawURLs.map(safeBlockedHost).find((value) => value !== undefined);
       return failure("no_allowed_host", blockedHost);
@@ -294,8 +408,15 @@ export function isAllowedDouyinPlaybackURL(rawURL: string): boolean {
     if (url.protocol !== "https:" || url.username || url.password || url.hash) return false;
     if (url.port && url.port !== "443") return false;
     const host = url.hostname.toLowerCase();
-    if (host === "douyinvod.com" || host.endsWith(".douyinvod.com")) return true;
-    if (host === "douyincdn.com" || host.endsWith(".douyincdn.com")) return true;
+    if (
+      host === "douyinvod.com" || host.endsWith(".douyinvod.com")
+      || host === "douyincdn.com" || host.endsWith(".douyincdn.com")
+      || host === "bytevod.com" || host.endsWith(".bytevod.com")
+      || host === "bytecdn.cn" || host.endsWith(".bytecdn.cn")
+      || host === "snssdk.com" || host.endsWith(".snssdk.com")
+      || host === "amemv.com" || host.endsWith(".amemv.com")
+      || host === "ixigua.com" || host.endsWith(".ixigua.com")
+    ) return true;
     return (host === "douyin.com" || host === "www.douyin.com")
       && /^\/aweme\/v1\/(?:web\/)?play\/$/u.test(url.pathname);
   } catch {
