@@ -207,12 +207,71 @@ public struct XTweetResolver: Sendable {
   }
 
   /// - Parameter includesRichContent: 是否顺带走一次 GraphQL 取全文和互动数。只要视频地址时
-  ///   （「下载视频」）不需要：那一步要先激活匿名令牌，冷启动时偶尔拖过 25 秒的刷新超时，
-  ///   视频地址明明拿到了也报「暂时无法重新获取播放地址」（2026-10-03 实测第一次点失败、第二次成功）。
+  ///   （「下载视频」）不需要提前并发：先试 syndication，仅在它失败（例如 2026-12 X 给
+  ///   syndication 加反爬返回 403）时才降级到 GraphQL，兼顾热路径速度与可用性。
   public func resolveTweet(id: String, includesRichContent: Bool = true) async -> ResolvedTweet? {
-    guard Self.isValidTweetID(id),
-          var components = URLComponents(string: "https://cdn.syndication.twimg.com/tweet-result")
+    guard Self.isValidTweetID(id) else { return nil }
+
+    // These two reads are independent. Overlap them within ONE queued tweet,
+    // retaining the serial WebKit/save queue and awaiting full text before saving.
+    async let supplementaryBody: Data? = includesRichContent ? await fetchGraphQLBody(id: id) : nil
+    let syndicationPayload = await fetchSyndicationPayload(id: id)
+
+    if let payload = syndicationPayload {
+      // 每条推文都走一次匿名 TweetResultByRestId：补互动数字，长推文/文章
+      // 再顺手取全文。失败时正文、图片、视频全部保留 syndication，不假装成功。
+      var fullText: String?
+      var article = payload.article.flatMap(Self.previewArticle)
+      var metrics: XTweetMetrics?
+      if let graphQLBody = await supplementaryBody,
+         let richContent = Self.richContentFromGraphQL(graphQLBody) {
+        fullText = richContent.noteText
+        article = richContent.article ?? article
+        metrics = richContent.metrics
+      }
+      // 封面在 article.cover_media，不在正文块里。GraphQL 全文若没带上，
+      // 仍用 syndication 这份封面补到文首，避免只剩中间插图。
+      if let current = article {
+        article = XArticleContent(
+          title: current.title,
+          markdown: Self.prependArticleCover(current.markdown, coverURL: Self.coverURL(from: payload.article)),
+          isComplete: current.isComplete
+        )
+      }
+      return Self.tweet(
+        from: payload,
+        id: id,
+        overrideText: fullText,
+        articleContent: article,
+        metrics: metrics
+      )
+    }
+
+    // syndication 失败（如 X 源站返回 403 Forbidden）时，降级用匿名 GraphQL 完整解析推文与视频。
+    let fallbackBody: Data?
+    if includesRichContent {
+      fallbackBody = await supplementaryBody
+    } else {
+      fallbackBody = await fetchGraphQLBody(id: id)
+    }
+    guard let fallbackBody,
+          let payload = Self.payloadFromGraphQL(fallbackBody)
     else { return nil }
+
+    let richContent = Self.richContentFromGraphQL(fallbackBody)
+    return Self.tweet(
+      from: payload,
+      id: id,
+      overrideText: richContent?.noteText,
+      articleContent: richContent?.article,
+      metrics: richContent?.metrics
+    )
+  }
+
+  private func fetchSyndicationPayload(id: String) async -> Payload? {
+    guard var components = URLComponents(string: "https://cdn.syndication.twimg.com/tweet-result") else {
+      return nil
+    }
     components.queryItems = [
       .init(name: "id", value: id),
       // 端点要求带一个 token 参数，但不校验其取值。
@@ -220,10 +279,6 @@ public struct XTweetResolver: Sendable {
       .init(name: "lang", value: "en"),
     ]
     guard let endpoint = components.url else { return nil }
-
-    // These two reads are independent. Overlap them within ONE queued tweet,
-    // retaining the serial WebKit/save queue and awaiting full text before saving.
-    async let supplementary: GraphQLRichContent? = includesRichContent ? await richContent(id: id) : nil
     guard let response = try? await resources.fetchResource(
       .init(
         url: endpoint,
@@ -234,35 +289,7 @@ public struct XTweetResolver: Sendable {
         }
       )
     ), (200...299).contains(response.statusCode) else { return nil }
-
-    guard let payload = try? JSONDecoder().decode(Payload.self, from: response.body) else { return nil }
-
-    // 每条推文都走一次匿名 TweetResultByRestId：补互动数字，长推文/文章
-    // 再顺手取全文。失败时正文、图片、视频全部保留 syndication，不假装成功。
-    var fullText: String?
-    var article = payload.article.flatMap(Self.previewArticle)
-    var metrics: XTweetMetrics?
-    if let richContent = await supplementary {
-      fullText = richContent.noteText
-      article = richContent.article ?? article
-      metrics = richContent.metrics
-    }
-    // 封面在 article.cover_media，不在正文块里。GraphQL 全文若没带上，
-    // 仍用 syndication 这份封面补到文首，避免只剩中间插图。
-    if let current = article {
-      article = XArticleContent(
-        title: current.title,
-        markdown: Self.prependArticleCover(current.markdown, coverURL: Self.coverURL(from: payload.article)),
-        isComplete: current.isComplete
-      )
-    }
-    return Self.tweet(
-      from: payload,
-      id: id,
-      overrideText: fullText,
-      articleContent: article,
-      metrics: metrics
-    )
+    return try? JSONDecoder().decode(Payload.self, from: response.body)
   }
 
   // MARK: - 长推文全文（逆向 GraphQL，会随 X 改版失效，失效即降级回 syndication）
@@ -280,11 +307,11 @@ public struct XTweetResolver: Sendable {
     let metrics: XTweetMetrics?
   }
 
-  private func richContent(id: String) async -> GraphQLRichContent? {
-    await fetchRichContent(id: id, retryOnAuthFailure: true)
+  private func fetchGraphQLBody(id: String) async -> Data? {
+    await fetchGraphQLBody(id: id, retryOnAuthFailure: true)
   }
 
-  private func fetchRichContent(id: String, retryOnAuthFailure: Bool) async -> GraphQLRichContent? {
+  private func fetchGraphQLBody(id: String, retryOnAuthFailure: Bool) async -> Data? {
     guard let token = await cachedGuestToken() else { return nil }
     let variables = "{\"tweetId\":\"\(id)\",\"withCommunity\":false,\"includePromotedContent\":false,\"withVoice\":false}"
     let features = Self.graphQLFeatures
@@ -316,17 +343,218 @@ public struct XTweetResolver: Sendable {
     if response.statusCode == 401 || response.statusCode == 403 {
       await tokenCache.clear()
       if retryOnAuthFailure {
-        return await fetchRichContent(id: id, retryOnAuthFailure: false)
+        return await fetchGraphQLBody(id: id, retryOnAuthFailure: false)
       }
       return nil
     }
     guard (200...299).contains(response.statusCode) else { return nil }
+    return response.body
+  }
 
-    let noteText = Self.noteTextFromGraphQL(response.body)
-    let article = Self.articleContentFromGraphQL(response.body)
-    let metrics = Self.metricsFromGraphQL(response.body)
+  private static func richContentFromGraphQL(_ data: Data) -> GraphQLRichContent? {
+    let noteText = Self.noteTextFromGraphQL(data)
+    let article = Self.articleContentFromGraphQL(data)
+    let metrics = Self.metricsFromGraphQL(data)
     guard noteText != nil || article != nil || metrics != nil else { return nil }
     return GraphQLRichContent(noteText: noteText, article: article, metrics: metrics)
+  }
+
+  /// 从 `TweetResultByRestId` GraphQL 响应构造与 syndication 同构的 `Payload`，
+  /// 以便 syndication 返回 403 时无缝回退到同一套解析与媒体筛选逻辑。
+  static func payloadFromGraphQL(_ data: Data) -> Payload? {
+    guard let root = try? JSONSerialization.jsonObject(with: data),
+          let rawResult = graphQLTweetResultNode(root)
+    else { return nil }
+    let result = unwrapVisibilityTweet(rawResult)
+    let legacy = result["legacy"] as? [String: Any]
+    let articlePresent = articleContentFromGraphQL(data) != nil
+    guard legacy != nil || articlePresent else { return nil }
+
+    let user = graphQLUser(from: result)
+    let mediaItems = graphQLMediaItems(from: legacy)
+    let urlEntities = graphQLURLEntities(from: legacy)
+    let rawText = (legacy?["full_text"] as? String) ?? ""
+    let cleanedText = stripMediaShortURLs(rawText, mediaItems: mediaItems)
+
+    let photos: [Payload.Photo] = mediaItems.compactMap { item in
+      guard (item["type"] as? String)?.lowercased() == "photo",
+            let url = item["media_url_https"] as? String,
+            isAllowedPhotoURL(url)
+      else { return nil }
+      return Payload.Photo(url: url)
+    }
+
+    let mediaDetails: [Payload.MediaDetail] = mediaItems.map { item in
+      let videoInfoDict = item["video_info"] as? [String: Any]
+      let variants: [Payload.Variant]? = (videoInfoDict?["variants"] as? [[String: Any]])?.map { variant in
+        Payload.Variant(
+          bitrate: intValue(variant["bitrate"]),
+          content_type: variant["content_type"] as? String,
+          url: variant["url"] as? String
+        )
+      }
+      let durationMillis: Double? = {
+        if let num = videoInfoDict?["duration_millis"] as? NSNumber { return num.doubleValue }
+        if let str = videoInfoDict?["duration_millis"] as? String { return Double(str) }
+        return nil
+      }()
+      let videoInfo = videoInfoDict == nil ? nil : Payload.VideoInfo(
+        duration_millis: durationMillis,
+        variants: variants
+      )
+      return Payload.MediaDetail(
+        type: item["type"] as? String,
+        media_url_https: item["media_url_https"] as? String,
+        video_info: videoInfo
+      )
+    }
+
+    let quotedTweet: Payload.QuotedTweet? = {
+      guard let quotedWrapper = result["quoted_status_result"] as? [String: Any],
+            let rawQuoted = quotedWrapper["result"] as? [String: Any]
+      else { return nil }
+      let quoted = unwrapVisibilityTweet(rawQuoted)
+      let quotedLegacy = quoted["legacy"] as? [String: Any]
+      let quotedMedia = graphQLMediaItems(from: quotedLegacy)
+      let quotedNoteText: String? = {
+        guard let note = quoted["note_tweet"] as? [String: Any],
+              let results = note["note_tweet_results"] as? [String: Any],
+              let noteResult = results["result"] as? [String: Any],
+              let text = noteResult["text"] as? String, !text.isEmpty
+        else { return nil }
+        return expandShortURLs(text, urls: urlsFromEntitySet(noteResult["entity_set"]))
+      }()
+      let quotedRawText = quotedNoteText ?? {
+        let base = stripMediaShortURLs((quotedLegacy?["full_text"] as? String) ?? "", mediaItems: quotedMedia)
+        let expandedURLs = graphQLURLEntities(from: quotedLegacy).compactMap { entity -> (String, String)? in
+          guard let u = entity.url, let e = entity.expanded_url else { return nil }
+          return (u, e)
+        }
+        return expandShortURLs(base, urls: expandedURLs)
+      }()
+      let quotedPhotos: [Payload.Photo] = quotedMedia.compactMap { item in
+        guard (item["type"] as? String)?.lowercased() == "photo",
+              let url = item["media_url_https"] as? String,
+              isAllowedPhotoURL(url)
+        else { return nil }
+        return Payload.Photo(url: url)
+      }
+      let quotedID = stringValue(quoted["rest_id"]) ?? stringValue(quotedLegacy?["id_str"])
+      return Payload.QuotedTweet(
+        text: quotedRawText.isEmpty ? nil : quotedRawText,
+        user: graphQLUser(from: quoted),
+        photos: quotedPhotos.isEmpty ? nil : quotedPhotos,
+        id_str: quotedID
+      )
+    }()
+
+    let createdAt = (legacy?["created_at"] as? String).map(normalizeTwitterDateToISO8601)
+    return Payload(
+      text: cleanedText,
+      created_at: createdAt,
+      favorite_count: intValue(legacy?["favorite_count"]),
+      conversation_count: intValue(legacy?["reply_count"]),
+      user: user,
+      photos: photos.isEmpty ? nil : photos,
+      mediaDetails: mediaDetails.isEmpty ? nil : mediaDetails,
+      video: nil,
+      quoted_tweet: quotedTweet,
+      note_tweet: nil,
+      article: nil,
+      entities: urlEntities.isEmpty ? nil : Payload.Entities(urls: urlEntities)
+    )
+  }
+
+  private static func graphQLTweetResultNode(_ node: Any) -> [String: Any]? {
+    if let dictionary = node as? [String: Any] {
+      if let wrapper = dictionary["tweetResult"] as? [String: Any],
+         let result = wrapper["result"] as? [String: Any] {
+        return result
+      }
+      for value in dictionary.values {
+        if let found = graphQLTweetResultNode(value) { return found }
+      }
+    } else if let array = node as? [Any] {
+      for value in array {
+        if let found = graphQLTweetResultNode(value) { return found }
+      }
+    }
+    return nil
+  }
+
+  private static func unwrapVisibilityTweet(_ node: [String: Any]) -> [String: Any] {
+    if node["legacy"] == nil, let inner = node["tweet"] as? [String: Any] {
+      return inner
+    }
+    return node
+  }
+
+  private static func graphQLUser(from tweetNode: [String: Any]) -> Payload.User? {
+    guard let core = tweetNode["core"] as? [String: Any],
+          let userResults = core["user_results"] as? [String: Any],
+          let userResult = userResults["result"] as? [String: Any]
+    else { return nil }
+    // 2026 年 X GraphQL 把 name / screen_name 从 user.legacy 迁到了 user.core；两者都查。
+    let userCore = userResult["core"] as? [String: Any]
+    let userLegacy = userResult["legacy"] as? [String: Any]
+    let name = (userCore?["name"] as? String) ?? (userLegacy?["name"] as? String)
+    let screenName = (userCore?["screen_name"] as? String) ?? (userLegacy?["screen_name"] as? String)
+    guard name != nil || screenName != nil else { return nil }
+    return Payload.User(name: name, screen_name: screenName)
+  }
+
+  private static func graphQLMediaItems(from legacy: [String: Any]?) -> [[String: Any]] {
+    if let ext = legacy?["extended_entities"] as? [String: Any],
+       let media = ext["media"] as? [[String: Any]], !media.isEmpty {
+      return media
+    }
+    if let entities = legacy?["entities"] as? [String: Any],
+       let media = entities["media"] as? [[String: Any]] {
+      return media
+    }
+    return []
+  }
+
+  private static func graphQLURLEntities(from legacy: [String: Any]?) -> [Payload.URLEntity] {
+    guard let entities = legacy?["entities"] as? [String: Any],
+          let urls = entities["urls"] as? [[String: Any]]
+    else { return [] }
+    return urls.compactMap { item in
+      guard let url = item["url"] as? String,
+            let expanded = item["expanded_url"] as? String
+      else { return nil }
+      return Payload.URLEntity(url: url, expanded_url: expanded)
+    }
+  }
+
+  private static func stripMediaShortURLs(_ text: String, mediaItems: [[String: Any]]) -> String {
+    var result = text
+    for item in mediaItems {
+      guard let shortURL = item["url"] as? String, !shortURL.isEmpty else { continue }
+      result = result.replacingOccurrences(of: shortURL, with: "")
+    }
+    return result.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  private static let twitterDateFormatter: DateFormatter = {
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.timeZone = TimeZone(secondsFromGMT: 0)
+    formatter.dateFormat = "EEE MMM dd HH:mm:ss Z yyyy"
+    return formatter
+  }()
+
+  private nonisolated(unsafe) static let isoDateFormatter: ISO8601DateFormatter = {
+    let formatter = ISO8601DateFormatter()
+    formatter.formatOptions = [.withInternetDateTime]
+    return formatter
+  }()
+
+  static func normalizeTwitterDateToISO8601(_ raw: String) -> String {
+    if let parsed = twitterDateFormatter.date(from: raw) {
+      return isoDateFormatter.string(from: parsed)
+    }
+    return raw
   }
 
   private func cachedGuestToken() async -> String? {
@@ -791,8 +1019,8 @@ public struct XTweetResolver: Sendable {
     let text = (overrideText?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
       ?? syndicationText
     let video = bestVideo(in: payload, author: payload.user?.name)
-    // 正文为空且没有视频，说明这条推文没有任何可留存的内容。
-    guard !text.isEmpty || video != nil else { return nil }
+    // 正文、视频、文章三者皆空，说明这条推文没有任何可留存的内容。
+    guard !text.isEmpty || video != nil || articleContent != nil else { return nil }
     // `photos` 的语义就是照片；视频封面只出现在 mediaDetails 里，不会混进来。
     let photos = (payload.photos ?? [])
       .compactMap(\.url)

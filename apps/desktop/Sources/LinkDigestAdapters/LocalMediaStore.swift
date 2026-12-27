@@ -1,3 +1,4 @@
+import AVFoundation
 import CryptoKit
 import Foundation
 import LinkDigestCore
@@ -190,7 +191,170 @@ public final class LocalMediaStore: @unchecked Sendable {
     public let didCreateFile: Bool
   }
 
-  public func storeDetailed(data: Data, preferredExtension: String) throws -> StoredFile {
+  /// 实际文件时长与预期正片时长是否明显不符：
+  /// 偏差同时超过 2 秒且超过预期时长的 10%（即 `abs(actual - expected) > max(2.0, expected * 0.10)`），
+  /// 或在预期时长超过 2 秒时实际时长不可读/为 0。
+  /// 仅按时长核对，不因“无音轨”拒收合法无声视频。
+  public static func isDurationMismatch(actualSeconds: Double, expectedSeconds: Double) -> Bool {
+    guard expectedSeconds.isFinite, expectedSeconds > 0 else { return false }
+    guard actualSeconds.isFinite, actualSeconds > 0 else {
+      return expectedSeconds > 2.0
+    }
+    let tolerance = max(2.0, expectedSeconds * 0.10)
+    return abs(actualSeconds - expectedSeconds) > tolerance
+  }
+
+  /// 用 AVFoundation 读取本机媒体的实测时长（秒）。仅检查时长，合法无声视频正常返回正数时长。
+  public static func probeDurationSeconds(at fileURL: URL) async -> Double? {
+    let asset = AVURLAsset(url: fileURL)
+    guard let duration = try? await asset.load(.duration) else { return nil }
+    let seconds = CMTimeGetSeconds(duration)
+    guard seconds.isFinite, seconds > 0 else { return nil }
+    return seconds
+  }
+
+  /// 同步快速读取 MP4/MOV（ISO BMFF）的 `moov/mvhd`（及分片 MP4 的 `mvex/mehd`）实测时长。
+  /// 仅做按 box 跳读，不把大文件读入内存，供 `storeDetailed` / `hasLocalMediaFile` 等同步校验使用。
+  public static func measuredDurationSecondsSync(at fileURL: URL) -> Double? {
+    guard let handle = try? FileHandle(forReadingFrom: fileURL) else { return nil }
+    defer { try? handle.close() }
+    guard let fileSize = try? handle.seekToEnd(), fileSize >= 16 else { return nil }
+    return parseISOBMFFDuration(totalSize: fileSize) { offset, count in
+      guard offset < fileSize else { return nil }
+      do {
+        try handle.seek(toOffset: offset)
+        return try handle.read(upToCount: count)
+      } catch {
+        return nil
+      }
+    }
+  }
+
+  public static func measuredDurationSecondsSync(in data: Data) -> Double? {
+    let totalSize = UInt64(data.count)
+    guard totalSize >= 16 else { return nil }
+    return parseISOBMFFDuration(totalSize: totalSize) { offset, count in
+      guard offset < totalSize else { return nil }
+      let start = Int(offset)
+      let end = min(data.count, start + count)
+      guard end > start else { return nil }
+      return Data(data[start..<end])
+    }
+  }
+
+  private static func parseISOBMFFDuration(
+    totalSize: UInt64,
+    read: (UInt64, Int) -> Data?
+  ) -> Double? {
+    func u32(_ bytes: Data, at offset: Int) -> UInt32 {
+      (UInt32(bytes[offset]) << 24)
+        | (UInt32(bytes[offset + 1]) << 16)
+        | (UInt32(bytes[offset + 2]) << 8)
+        | UInt32(bytes[offset + 3])
+    }
+    func u64(_ bytes: Data, at offset: Int) -> UInt64 {
+      (UInt64(u32(bytes, at: offset)) << 32) | UInt64(u32(bytes, at: offset + 4))
+    }
+    func nextBox(
+      at offset: UInt64,
+      limit: UInt64
+    ) -> (type: String, payloadStart: UInt64, end: UInt64)? {
+      guard offset + 8 <= limit, let header = read(offset, 16), header.count >= 8 else { return nil }
+      let size32 = u32(header, at: 0)
+      guard let type = String(bytes: header[4..<8], encoding: .ascii) else { return nil }
+      let boxSize: UInt64
+      let headerSize: UInt64
+      if size32 == 1 {
+        guard header.count >= 16 else { return nil }
+        boxSize = u64(header, at: 8)
+        headerSize = 16
+      } else if size32 == 0 {
+        boxSize = limit - offset
+        headerSize = 8
+      } else {
+        boxSize = UInt64(size32)
+        headerSize = 8
+      }
+      guard boxSize >= headerSize, boxSize <= limit - offset else { return nil }
+      return (type, offset + headerSize, offset + boxSize)
+    }
+
+    var cursor: UInt64 = 0
+    for _ in 0..<128 where cursor + 8 <= totalSize {
+      guard let box = nextBox(at: cursor, limit: totalSize) else { return nil }
+      if box.type == "moov" {
+        var mvhdTimescale: UInt32 = 0
+        var mehdDuration: UInt64?
+        var childCursor = box.payloadStart
+        for _ in 0..<128 where childCursor + 8 <= box.end {
+          guard let child = nextBox(at: childCursor, limit: box.end) else { break }
+          if child.type == "mvhd" {
+            let payloadLen = child.end - child.payloadStart
+            if let payload = read(child.payloadStart, Int(min(payloadLen, 36))), payload.count >= 20 {
+              let version = payload[0]
+              if version == 0 {
+                let timescale = u32(payload, at: 12)
+                let duration = u32(payload, at: 16)
+                mvhdTimescale = timescale
+                if timescale > 0, duration > 0, duration != UInt32.max {
+                  let seconds = Double(duration) / Double(timescale)
+                  if seconds.isFinite, seconds > 0 { return seconds }
+                }
+              } else if version == 1, payload.count >= 32 {
+                let timescale = u32(payload, at: 20)
+                let duration = u64(payload, at: 24)
+                mvhdTimescale = timescale
+                if timescale > 0, duration > 0, duration != UInt64.max {
+                  let seconds = Double(duration) / Double(timescale)
+                  if seconds.isFinite, seconds > 0 { return seconds }
+                }
+              }
+            }
+          } else if child.type == "mvex" {
+            var mvexCursor = child.payloadStart
+            for _ in 0..<32 where mvexCursor + 8 <= child.end {
+              guard let grand = nextBox(at: mvexCursor, limit: child.end) else { break }
+              if grand.type == "mehd" {
+                let len = grand.end - grand.payloadStart
+                if let payload = read(grand.payloadStart, Int(min(len, 16))), payload.count >= 8 {
+                  let version = payload[0]
+                  if version == 0 {
+                    let duration = UInt64(u32(payload, at: 4))
+                    if duration > 0, duration != UInt64(UInt32.max) { mehdDuration = duration }
+                  } else if version == 1, payload.count >= 12 {
+                    let duration = u64(payload, at: 4)
+                    if duration > 0, duration != UInt64.max { mehdDuration = duration }
+                  }
+                }
+              }
+              mvexCursor = grand.end
+            }
+          }
+          childCursor = child.end
+        }
+        if mvhdTimescale > 0, let fragmentDuration = mehdDuration {
+          let seconds = Double(fragmentDuration) / Double(mvhdTimescale)
+          if seconds.isFinite, seconds > 0 { return seconds }
+        }
+        return nil
+      }
+      cursor = box.end
+    }
+    return nil
+  }
+
+  public func storeDetailed(
+    data: Data,
+    preferredExtension: String,
+    expectedDurationSeconds: Double? = nil,
+    measuredDurationSeconds: Double? = nil
+  ) throws -> StoredFile {
+    if let expected = expectedDurationSeconds, expected.isFinite, expected > 0 {
+      let actual = measuredDurationSeconds ?? Self.measuredDurationSecondsSync(in: data) ?? 0
+      if Self.isDurationMismatch(actualSeconds: actual, expectedSeconds: expected) {
+        throw MediaDownloadError.durationMismatch(actualSeconds: actual, expectedSeconds: expected)
+      }
+    }
     let directoryLease: SecurityScopedURLLease?
     do { directoryLease = try storagePreference?.directoryLease() }
     catch { throw MediaDownloadError.storageLocationUnavailable }
@@ -215,13 +379,23 @@ public final class LocalMediaStore: @unchecked Sendable {
     let destination = directory.appendingPathComponent(relative, isDirectory: false)
     var didCreateFile = false
     if fileManager.fileExists(atPath: destination.path) {
-      try validateExistingDestination(destination, expectedSHA256: sha)
+      try validateExistingDestination(
+        destination,
+        expectedSHA256: sha,
+        expectedDurationSeconds: expectedDurationSeconds,
+        measuredDurationSeconds: measuredDurationSeconds
+      )
     } else {
       let temporary = directory.appendingPathComponent(".linkdigest-\(UUID().uuidString).tmp", isDirectory: false)
       do {
         try data.write(to: temporary, options: [.withoutOverwriting])
         if fileManager.fileExists(atPath: destination.path) {
-          try validateExistingDestination(destination, expectedSHA256: sha)
+          try validateExistingDestination(
+            destination,
+            expectedSHA256: sha,
+            expectedDurationSeconds: expectedDurationSeconds,
+            measuredDurationSeconds: measuredDurationSeconds
+          )
           try? fileManager.removeItem(at: temporary)
         } else {
           try fileManager.moveItem(at: temporary, to: destination)
@@ -252,10 +426,21 @@ public final class LocalMediaStore: @unchecked Sendable {
   }
 
   /// 流式落库：从本机临时文件计算分块 SHA-256 并原子移入媒体目录，不把大文件读进内存。
-  public func storeDetailed(fileAt sourceURL: URL, preferredExtension: String) throws -> StoredFile {
+  public func storeDetailed(
+    fileAt sourceURL: URL,
+    preferredExtension: String,
+    expectedDurationSeconds: Double? = nil,
+    measuredDurationSeconds: Double? = nil
+  ) throws -> StoredFile {
     let values = try? sourceURL.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
     guard values?.isRegularFile == true, let rawSize = values?.fileSize, rawSize > 0 else {
       throw MediaDownloadError.emptyBody
+    }
+    if let expected = expectedDurationSeconds, expected.isFinite, expected > 0 {
+      let actual = measuredDurationSeconds ?? Self.measuredDurationSecondsSync(at: sourceURL) ?? 0
+      if Self.isDurationMismatch(actualSeconds: actual, expectedSeconds: expected) {
+        throw MediaDownloadError.durationMismatch(actualSeconds: actual, expectedSeconds: expected)
+      }
     }
     let directoryLease: SecurityScopedURLLease?
     do { directoryLease = try storagePreference?.directoryLease() }
@@ -279,13 +464,23 @@ public final class LocalMediaStore: @unchecked Sendable {
     let destination = directory.appendingPathComponent(relative, isDirectory: false)
     var didCreateFile = false
     if fileManager.fileExists(atPath: destination.path) {
-      try validateExistingDestination(destination, expectedSHA256: sha)
+      try validateExistingDestination(
+        destination,
+        expectedSHA256: sha,
+        expectedDurationSeconds: expectedDurationSeconds,
+        measuredDurationSeconds: measuredDurationSeconds
+      )
     } else {
       let temporary = directory.appendingPathComponent(".linkdigest-\(UUID().uuidString).tmp", isDirectory: false)
       do {
         try fileManager.copyItem(at: sourceURL, to: temporary)
         if fileManager.fileExists(atPath: destination.path) {
-          try validateExistingDestination(destination, expectedSHA256: sha)
+          try validateExistingDestination(
+            destination,
+            expectedSHA256: sha,
+            expectedDurationSeconds: expectedDurationSeconds,
+            measuredDurationSeconds: measuredDurationSeconds
+          )
           try? fileManager.removeItem(at: temporary)
         } else {
           try fileManager.moveItem(at: temporary, to: destination)
@@ -340,7 +535,15 @@ public final class LocalMediaStore: @unchecked Sendable {
     try? fileManager.removeItem(at: stored.fileURL)
   }
 
-  private func validateExistingDestination(_ url: URL, expectedSHA256: String) throws {
+  /// 内容哈希只能证明字节未损坏，不能证明目标文件就是预期正片。
+  /// 当调用方给出预期时长时，复用已存在的同哈希文件前必须再次核对实测时长，
+  /// 防止不同作品因抓到同一段 2.6 秒占位/广告片而静默复用旧文件。
+  private func validateExistingDestination(
+    _ url: URL,
+    expectedSHA256: String,
+    expectedDurationSeconds: Double? = nil,
+    measuredDurationSeconds: Double? = nil
+  ) throws {
     let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey])
     guard values?.isRegularFile == true,
           values?.isDirectory != true,
@@ -348,6 +551,12 @@ public final class LocalMediaStore: @unchecked Sendable {
           let bytes = try? Data(contentsOf: url, options: [.mappedIfSafe]),
           Self.contentSHA256(bytes) == expectedSHA256
     else { throw MediaDownloadError.unsafeDestination }
+    if let expected = expectedDurationSeconds, expected.isFinite, expected > 0 {
+      let actual = measuredDurationSeconds ?? Self.measuredDurationSecondsSync(at: url) ?? 0
+      if Self.isDurationMismatch(actualSeconds: actual, expectedSeconds: expected) {
+        throw MediaDownloadError.durationMismatch(actualSeconds: actual, expectedSeconds: expected)
+      }
+    }
   }
 
   public func deleteFileIfUnreferenced(relativePath: String, stillReferenced: Bool) {
@@ -849,6 +1058,7 @@ public final class VideoMediaDownloader: @unchecked Sendable {
   private let streamDownloader: SafeMediaStreamDownloader?
   private let ffmpegExecutableProvider: @Sendable () -> URL?
   private let hlsAdmitURL: (@Sendable (URL) async throws -> Void)?
+  private let durationProbe: @Sendable (URL) async -> Double?
 
   /// CDNs (notably Douyin) reject the default `LinkDigest/0.1` client with 403.
   /// Present the same public browser identity as the audio-download path; still
@@ -865,7 +1075,8 @@ public final class VideoMediaDownloader: @unchecked Sendable {
     },
     streamDownloader: SafeMediaStreamDownloader? = nil,
     ffmpegExecutableProvider: (@Sendable () -> URL?)? = nil,
-    hlsAdmitURL: (@Sendable (URL) async throws -> Void)? = nil
+    hlsAdmitURL: (@Sendable (URL) async throws -> Void)? = nil,
+    durationProbe: (@Sendable (URL) async -> Double?)? = nil
   ) {
     self.resources = resources
     self.store = store
@@ -873,6 +1084,7 @@ public final class VideoMediaDownloader: @unchecked Sendable {
     self.streamDownloader = streamDownloader
     self.ffmpegExecutableProvider = ffmpegExecutableProvider ?? { HLSStreamDownloader.defaultFFmpegExecutable() }
     self.hlsAdmitURL = hlsAdmitURL
+    self.durationProbe = durationProbe ?? { await LocalMediaStore.probeDurationSeconds(at: $0) }
   }
 
   /// 提取页面 origin 作为泛站点最小 Referer/Origin，不携带路径、查询串、token 或 Cookie。
@@ -895,13 +1107,15 @@ public final class VideoMediaDownloader: @unchecked Sendable {
     media: CaptureMedia,
     taskID: TaskID,
     snapshotID: ContentSnapshotID?,
-    pageURL: String? = nil
+    pageURL: String? = nil,
+    expectedDurationSeconds: Double? = nil
   ) async throws -> MediaAsset {
     try await downloadAndStoreResult(
       media: media,
       taskID: taskID,
       snapshotID: snapshotID,
-      pageURL: pageURL
+      pageURL: pageURL,
+      expectedDurationSeconds: expectedDurationSeconds
     ).asset
   }
 
@@ -914,12 +1128,17 @@ public final class VideoMediaDownloader: @unchecked Sendable {
     media: CaptureMedia,
     taskID: TaskID,
     snapshotID: ContentSnapshotID?,
-    pageURL: String? = nil
+    pageURL: String? = nil,
+    expectedDurationSeconds: Double? = nil
   ) async throws -> DownloadResult {
     let candidates = Self.downloadCandidates(primary: media.videoURL, fallbacks: media.fallbackVideoURLs)
     guard let primary = candidates.first else {
       throw MediaDownloadError.invalidURL
     }
+    let effectiveExpectedDuration = Self.resolvedExpectedDuration(
+      primary: media.durationSeconds,
+      fallback: expectedDurationSeconds
+    )
     AppLog.info(.media, "media_download_started", [
       "host": AppLog.host(primary),
       "platform": media.platform,
@@ -940,7 +1159,8 @@ public final class VideoMediaDownloader: @unchecked Sendable {
           media: media,
           taskID: taskID,
           snapshotID: snapshotID,
-          pageURL: pageURL
+          pageURL: pageURL,
+          expectedDurationSeconds: effectiveExpectedDuration
         )
       } catch MediaDownloadError.responseTooLarge {
         lastTooLarge = .responseTooLarge
@@ -953,6 +1173,46 @@ public final class VideoMediaDownloader: @unchecked Sendable {
     let error = lastTooLarge ?? MediaDownloadError.invalidURL
     Self.logDownloadFailure(error, url: candidates.last ?? primary, platform: media.platform)
     throw error
+  }
+
+  private static func resolvedExpectedDuration(primary: Double?, fallback: Double?) -> Double? {
+    if let primary, primary.isFinite, primary > 0 { return primary }
+    if let fallback, fallback.isFinite, fallback > 0 { return fallback }
+    return nil
+  }
+
+  private func validateDownloadedDuration(
+    fileURL: URL,
+    expectedDurationSeconds: Double?
+  ) async throws -> Double? {
+    let actual = await durationProbe(fileURL)
+    if let expected = expectedDurationSeconds, expected.isFinite, expected > 0 {
+      let measured = actual ?? 0
+      if LocalMediaStore.isDurationMismatch(actualSeconds: measured, expectedSeconds: expected) {
+        throw MediaDownloadError.durationMismatch(
+          actualSeconds: measured,
+          expectedSeconds: expected
+        )
+      }
+    }
+    return actual
+  }
+
+  private func validateDownloadedDuration(
+    data: Data,
+    fileExtension: String,
+    expectedDurationSeconds: Double?
+  ) async throws -> Double? {
+    let workspace = FileManager.default.temporaryDirectory
+      .appendingPathComponent("linkdigest-probe-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: workspace) }
+    let probeURL = workspace.appendingPathComponent("probe.\(fileExtension)", isDirectory: false)
+    try data.write(to: probeURL, options: .atomic)
+    return try await validateDownloadedDuration(
+      fileURL: probeURL,
+      expectedDurationSeconds: expectedDurationSeconds
+    )
   }
 
   /// 主地址必须是 https；不合法时返回空，调用方仍按无效地址失败，不拿备用档顶上。
@@ -987,7 +1247,8 @@ public final class VideoMediaDownloader: @unchecked Sendable {
     media: CaptureMedia,
     taskID: TaskID,
     snapshotID: ContentSnapshotID?,
-    pageURL: String?
+    pageURL: String?,
+    expectedDurationSeconds: Double?
   ) async throws -> DownloadResult {
     // Douyin CDN rejects bare clients without a same-site Referer (403).
     // Use the public page URL when present; never attach cookies or credentials.
@@ -1027,7 +1288,8 @@ public final class VideoMediaDownloader: @unchecked Sendable {
         referer: headers["Referer"],
         effectiveLimit: effectiveLimit,
         taskID: taskID,
-        snapshotID: snapshotID
+        snapshotID: snapshotID,
+        expectedDurationSeconds: expectedDurationSeconds
       )
     }
 
@@ -1039,7 +1301,8 @@ public final class VideoMediaDownloader: @unchecked Sendable {
         effectiveLimit: effectiveLimit,
         streamDownloader: streamDownloader,
         taskID: taskID,
-        snapshotID: snapshotID
+        snapshotID: snapshotID,
+        expectedDurationSeconds: expectedDurationSeconds
       )
     }
 
@@ -1095,7 +1358,17 @@ public final class VideoMediaDownloader: @unchecked Sendable {
       }
     }
 
-    let stored = try store.storeDetailed(data: body, preferredExtension: fileExtension)
+    let measuredDuration = try await validateDownloadedDuration(
+      data: body,
+      fileExtension: fileExtension,
+      expectedDurationSeconds: expectedDurationSeconds
+    )
+    let stored = try store.storeDetailed(
+      data: body,
+      preferredExtension: fileExtension,
+      expectedDurationSeconds: expectedDurationSeconds,
+      measuredDurationSeconds: measuredDuration
+    )
     let asset = MediaAsset(
       taskID: taskID,
       snapshotID: snapshotID,
@@ -1103,7 +1376,7 @@ public final class VideoMediaDownloader: @unchecked Sendable {
       fileBookmark: stored.fileBookmark,
       contentSHA256: stored.sha256,
       byteSize: Int64(body.count),
-      durationSeconds: media.durationSeconds,
+      durationSeconds: measuredDuration ?? media.durationSeconds,
       platform: media.platform,
       author: media.author,
       transcriptionStatus: .none,
@@ -1123,7 +1396,8 @@ public final class VideoMediaDownloader: @unchecked Sendable {
     referer: String?,
     effectiveLimit: Int,
     taskID: TaskID,
-    snapshotID: ContentSnapshotID?
+    snapshotID: ContentSnapshotID?,
+    expectedDurationSeconds: Double?
   ) async throws -> DownloadResult {
     guard let ffmpegURL = ffmpegExecutableProvider() else {
       throw MediaDownloadError.unsupportedContainer
@@ -1143,7 +1417,16 @@ public final class VideoMediaDownloader: @unchecked Sendable {
       admitURL: hlsAdmitURL
     )
     let fileExtension = try LocalMediaStore.validatedContainer(fileAt: outputURL, contentType: "video/mp4")
-    let stored = try store.storeDetailed(fileAt: outputURL, preferredExtension: fileExtension)
+    let measuredDuration = try await validateDownloadedDuration(
+      fileURL: outputURL,
+      expectedDurationSeconds: expectedDurationSeconds
+    )
+    let stored = try store.storeDetailed(
+      fileAt: outputURL,
+      preferredExtension: fileExtension,
+      expectedDurationSeconds: expectedDurationSeconds,
+      measuredDurationSeconds: measuredDuration
+    )
     let asset = MediaAsset(
       taskID: taskID,
       snapshotID: snapshotID,
@@ -1151,7 +1434,7 @@ public final class VideoMediaDownloader: @unchecked Sendable {
       fileBookmark: stored.fileBookmark,
       contentSHA256: stored.sha256,
       byteSize: byteSize,
-      durationSeconds: media.durationSeconds,
+      durationSeconds: measuredDuration ?? media.durationSeconds,
       platform: media.platform,
       author: media.author,
       transcriptionStatus: .none,
@@ -1172,7 +1455,8 @@ public final class VideoMediaDownloader: @unchecked Sendable {
     effectiveLimit: Int,
     streamDownloader: SafeMediaStreamDownloader,
     taskID: TaskID,
-    snapshotID: ContentSnapshotID?
+    snapshotID: ContentSnapshotID?,
+    expectedDurationSeconds: Double?
   ) async throws -> DownloadResult {
     let workspace = FileManager.default.temporaryDirectory
       .appendingPathComponent("linkdigest-dl-\(UUID().uuidString)", isDirectory: true)
@@ -1207,7 +1491,10 @@ public final class VideoMediaDownloader: @unchecked Sendable {
       fileAt: videoTempURL,
       contentType: downloaded.contentType
     )
-    var finalTempURL = videoTempURL
+    // AVFoundation 按扩展名识别本地容器，落盘探测前先改名成已验证的 .mp4/.mov。
+    let typedVideoURL = workspace.appendingPathComponent("video.\(fileExtension)", isDirectory: false)
+    try FileManager.default.moveItem(at: videoTempURL, to: typedVideoURL)
+    var finalTempURL = typedVideoURL
     var finalByteSize = downloaded.byteSize
 
     if let companion = media.companionAudioURL,
@@ -1226,7 +1513,7 @@ public final class VideoMediaDownloader: @unchecked Sendable {
         guard audio.byteSize > 0 else { throw MediaDownloadError.emptyBody }
         _ = try LocalMediaStore.validatedContainer(fileAt: audioTempURL, contentType: audio.contentType)
         try await SeparateTrackMuxer.mux(
-          videoFileURL: videoTempURL,
+          videoFileURL: typedVideoURL,
           audioFileURL: audioTempURL,
           destinationURL: muxedURL
         )
@@ -1243,7 +1530,16 @@ public final class VideoMediaDownloader: @unchecked Sendable {
       }
     }
 
-    let stored = try store.storeDetailed(fileAt: finalTempURL, preferredExtension: fileExtension)
+    let measuredDuration = try await validateDownloadedDuration(
+      fileURL: finalTempURL,
+      expectedDurationSeconds: expectedDurationSeconds
+    )
+    let stored = try store.storeDetailed(
+      fileAt: finalTempURL,
+      preferredExtension: fileExtension,
+      expectedDurationSeconds: expectedDurationSeconds,
+      measuredDurationSeconds: measuredDuration
+    )
     let asset = MediaAsset(
       taskID: taskID,
       snapshotID: snapshotID,
@@ -1251,7 +1547,7 @@ public final class VideoMediaDownloader: @unchecked Sendable {
       fileBookmark: stored.fileBookmark,
       contentSHA256: stored.sha256,
       byteSize: finalByteSize,
-      durationSeconds: media.durationSeconds,
+      durationSeconds: measuredDuration ?? media.durationSeconds,
       platform: media.platform,
       author: media.author,
       transcriptionStatus: .none,
@@ -1280,6 +1576,7 @@ public final class VideoMediaDownloader: @unchecked Sendable {
     case .cancelled: return "MEDIA_CANCELLED"
     case .storageLocationUnavailable: return "MEDIA_STORAGE_UNAVAILABLE"
     case .unsafeDestination: return "MEDIA_UNSAFE_DESTINATION"
+    case .durationMismatch: return "MEDIA_DURATION_MISMATCH"
     }
   }
 

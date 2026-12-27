@@ -3235,6 +3235,8 @@ export type DouyinSingleItemMeta = {
   description: string;
   pageURL: string;
   mediaDescriptor?: MediaDescriptor;
+  /** True only when the selected DOM <video> proved identity for `awemeId`. */
+  mediaIdentityVerified?: boolean;
   stats?: { likes?: string; comments?: string; shares?: string; collects?: string };
   /** 图文帖（图集）的图片 CDN 地址，按页面渲染顺序；视频帖为空。 */
   imageURLs?: string[];
@@ -3464,10 +3466,13 @@ export function extractDouyinSingleItemMetaInPage(): DouyinSingleItemMeta | null
           }
         }
       }
-      const durations = Array.from(detail.querySelectorAll("[data-e2e='player-container'] video"))
+      const playerVideos = Array.from(detail.querySelectorAll("[data-e2e='player-container'] video"));
+      const durations = playerVideos
         .map((node) => (node as HTMLVideoElement).duration)
         .filter((value) => Number.isFinite(value) && value > 0);
-      const durationSeconds = durations.length > 0 && durations.every((value) => Math.abs(value - durations[0]!) < 1)
+      const durationSeconds = playerVideos.length > 0
+        && durations.length === playerVideos.length
+        && durations.every((value) => Math.abs(value - durations[0]!) < 1)
         ? durations[0]
         : undefined;
       return {
@@ -3821,6 +3826,7 @@ export function extractDouyinSingleItemMetaInPage(): DouyinSingleItemMeta | null
   let canonicalURL = `https://www.douyin.com/${canonicalKind}/${awemeId}`;
   const videoNodes = document.querySelectorAll("video");
   let mediaDescriptor: MediaDescriptor | undefined;
+  let mediaIdentityVerified = false;
   // Keep this bound inside the injected function: browser.scripting serializes
   // the function body without module-level helpers or constants.
   const maximumMediaCandidates = 1000;
@@ -3914,16 +3920,74 @@ export function extractDouyinSingleItemMetaInPage(): DouyinSingleItemMeta | null
       const ids = candidates[index]!.boundAwemeIds;
       return ids.length > 0 && ids.every((id) => id === awemeId);
     });
-    const hasExplicitOtherIdentity = pool.some((index) => {
-      const ids = candidates[index]!.boundAwemeIds;
-      return ids.some((id) => id !== awemeId);
-    });
-    if (identityMatches.length > 0) pool = identityMatches;
-    const identityMismatch = identityMatches.length === 0 && hasExplicitOtherIdentity;
+    const activeDetailContainer = (() => {
+      try {
+        const url = new URL(href);
+        const host = url.hostname.toLowerCase();
+        if (host !== "douyin.com" && !host.endsWith(".douyin.com")) return null;
+        if (url.pathname !== `/video/${awemeId}` && url.pathname !== `/video/${awemeId}/`) return null;
+        const recognizedItemValues = ["modal_id", "aweme_id", "item_id", "video_id", "group_id"]
+          .flatMap((key) => url.searchParams.getAll(key));
+        if (recognizedItemValues.some((value) => value !== awemeId)) return null;
+        const detailNodes = typeof document.querySelectorAll === "function"
+          ? Array.from(document.querySelectorAll("[data-e2e='video-detail']"))
+          : [];
+        if (detailNodes.length === 1) return detailNodes[0]!;
+        if (detailNodes.length > 1) return null;
+        return document.querySelector("[data-e2e='video-detail']");
+      } catch {
+        return null;
+      }
+    })();
+    const isVideoInContainer = (container: Element, video: HTMLVideoElement): boolean => {
+      if (typeof container.contains === "function" && container.contains(video)) return true;
+      if (typeof container.querySelectorAll === "function") {
+        if (Array.from(container.querySelectorAll("video")).includes(video)) return true;
+      }
+      let current: Element | null = video;
+      for (let depth = 0; current && depth < 16; depth += 1) {
+        if (current === container) return true;
+        current = current.parentElement;
+      }
+      return false;
+    };
+    let detailContainerMatches: number[] = [];
+    if (identityMatches.length === 0 && activeDetailContainer) {
+      const containerIds = new Set<string>();
+      if (typeof activeDetailContainer.getAttribute === "function") {
+        for (const attributeName of identityAttributeNames) {
+          addAwemeIds(activeDetailContainer.getAttribute(attributeName), containerIds);
+        }
+        addAwemeIds(activeDetailContainer.getAttribute("href"), containerIds);
+      }
+      const containerHasOtherId = [...containerIds].some((id) => id !== awemeId);
+      if (!containerHasOtherId) {
+        const inDetail = pool.filter((index) => isVideoInContainer(activeDetailContainer, candidates[index]!.video));
+        const detailHasOtherIdentity = inDetail.some((index) =>
+          candidates[index]!.boundAwemeIds.some((id) => id !== awemeId),
+        );
+        if (inDetail.length === 1 && !detailHasOtherIdentity) {
+          detailContainerMatches = inDetail;
+        }
+      }
+    }
 
-    if (identityMismatch) {
-      // The open URL identifies A, but the bounded video containers identify
-      // only other items. Never hand B's transient playback URL to A.
+    // 只有能证明属于当前作品的 <video>（boundAwemeIds 明确指向当前 awemeId，
+    // 或在规范 /video/{id} 详情页的唯一激活详情容器内且仅此一条）才允许进入候选。
+    // 没有身份证据时绝不按 playing/可见面积/屏幕中心猜直链，返回 multiple_candidates 交给后台兜底。
+    if (identityMatches.length > 0) {
+      pool = identityMatches;
+      mediaIdentityVerified = true;
+    } else if (detailContainerMatches.length === 1) {
+      pool = detailContainerMatches;
+      mediaIdentityVerified = true;
+    } else {
+      pool = [];
+      mediaIdentityVerified = false;
+    }
+
+    if (pool.length === 0) {
+      // No identity-verified <video> for the locked aweme; leave selectedIndex undefined.
     } else if (pool.length === 1) {
       selectedIndex = pool[0];
       selectionReason = "singleCandidate";
@@ -3963,6 +4027,7 @@ export function extractDouyinSingleItemMetaInPage(): DouyinSingleItemMeta | null
     }
 
     if (selectedIndex === undefined) {
+      mediaIdentityVerified = false;
       mediaDescriptor = {
         kind: "unsupported",
         pageURL: href,
@@ -4256,7 +4321,7 @@ export function extractDouyinSingleItemMetaInPage(): DouyinSingleItemMeta | null
     ...(publishedAt ? { publishedAt } : {}),
     description,
     pageURL: href,
-    ...(mediaDescriptor ? { mediaDescriptor } : {}),
+    ...(mediaDescriptor ? { mediaDescriptor, mediaIdentityVerified } : {}),
     ...(hasDomStats ? { stats: definedDomStats } : {}),
     ...(imageURLs.length > 0 ? { imageURLs } : {}),
     metadataDiagnostic: {

@@ -2,7 +2,8 @@ import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { readBilibiliStreamInMainWorld } from "../src/content/bilibili";
-import { readXiaohongshuVideoStreamInMainWorld } from "../src/content/xiaohongshu";
+import { readXiaohongshuVideoStreamInMainWorld, xiaohongshuNoteID } from "../src/content/xiaohongshu";
+import { readXVideoStreamInMainWorld, xCanonicalStatusURL, xStatusTweetID } from "../src/content/x-video";
 import { validateCapture } from "../src/contract";
 
 /**
@@ -16,6 +17,7 @@ const stubWindow = (value: Record<string, unknown>) => {
 
 afterEach(() => {
   delete (globalThis as Record<string, unknown>).window;
+  delete (globalThis as Record<string, unknown>).document;
 });
 
 const xhsState = (note: Record<string, unknown>) => ({
@@ -149,6 +151,13 @@ describe("Xiaohongshu video stream resolver", () => {
     expect(stream?.backupURLs).toEqual(["https://sns-bak-v1.rednotecdn.com/stream/1080p_268.mp4"]);
     expect(stream?.durationSeconds).toBe(41);
     expect(stream?.sizeBytes).toBe(8_400_000);
+  });
+
+  it("extracts noteID from creator profile modal URLs as well as explore and discovery URLs", () => {
+    expect(
+      xiaohongshuNoteID("https://www.xiaohongshu.com/user/profile/5f3a1234000000000100abcd/6b27cc7c000000002501efe5?xsec_token=abc"),
+    ).toBe("6b27cc7c000000002501efe5");
+    expect(xiaohongshuNoteID("https://www.xiaohongshu.com/user/profile/5f3a1234000000000100abcd")).toBeUndefined();
   });
 });
 
@@ -312,6 +321,160 @@ describe("MAIN-world readers stay self-contained", () => {
     expect(stream?.url).toBe("https://sns-video-v2.xhscdn.com/a.mp4");
     expect(stream?.durationSeconds).toBe(12);
   });
+
+  it("runs the X video reader with no access to module scope", () => {
+    const reactRoot = {
+      firstElementChild: null,
+      __reactContainer$abc: {
+        child: {
+          memoizedProps: {
+            store: {
+              getState: () => ({
+                entities: {
+                  tweets: {
+                    entities: {
+                      "2136967796743430381": {
+                        id_str: "2136967796743430381",
+                        extended_entities: {
+                          media: [{
+                            type: "video",
+                            media_url_https: "https://pbs.twimg.com/amplify_video_thumb/2132494578322448384/img/cover.jpg",
+                            video_info: {
+                              duration_millis: 3368800,
+                              variants: [
+                                { content_type: "application/x-mpegURL", url: "https://video.twimg.com/amplify_video/2132494578322448384/pl/master.m3u8" },
+                                { bitrate: 256000, content_type: "video/mp4", url: "https://video.twimg.com/amplify_video/2132494578322448384/vid/avc1/462x270/low.mp4" },
+                                { bitrate: 2176000, content_type: "video/mp4", url: "https://video.twimg.com/amplify_video/2132494578322448384/vid/avc1/1236x720/high.mp4" },
+                              ],
+                            },
+                          }],
+                        },
+                      },
+                    },
+                  },
+                },
+              }),
+            },
+          },
+        },
+      },
+    };
+    (globalThis as Record<string, unknown>).document = {
+      querySelector: (sel: string) => (sel === "#react-root" ? reactRoot : null),
+      querySelectorAll: () => [],
+    };
+
+    const isolated = rebuild(readXVideoStreamInMainWorld);
+    const stream = isolated("2136967796743430381");
+
+    expect(stream?.url).toBe("https://video.twimg.com/amplify_video/2132494578322448384/vid/avc1/1236x720/high.mp4");
+    expect(stream?.backupURLs).toEqual(["https://video.twimg.com/amplify_video/2132494578322448384/vid/avc1/462x270/low.mp4"]);
+    expect(stream?.posterURL).toBe("https://pbs.twimg.com/amplify_video_thumb/2132494578322448384/img/cover.jpg");
+    expect(stream?.durationSeconds).toBeCloseTo(3368.8, 2);
+  });
+});
+
+describe("X video stream resolver", () => {
+  it("parses x.com / twitter.com status URLs and canonicalizes them", () => {
+    expect(xStatusTweetID("https://x.com/JamesDa55049936/status/2136967796743430381")).toBe("2136967796743430381");
+    expect(xStatusTweetID("https://mobile.twitter.com/user/statuses/1234567890?s=20")).toBe("1234567890");
+    expect(xStatusTweetID("https://x.com/home")).toBeUndefined();
+    expect(xStatusTweetID("https://example.com/u/status/1234567890")).toBeUndefined();
+    expect(xCanonicalStatusURL("https://mobile.twitter.com/JamesDa55049936/status/2136967796743430381?s=46"))
+      .toBe("https://x.com/JamesDa55049936/status/2136967796743430381");
+  });
+
+  it("reads video variants from React Fiber tweet object, skips m3u8/foreign hosts, and ignores other tweet IDs", () => {
+    const statusLink = { getAttribute: (name: string) => (name === "href" ? "/JamesDa55049936/status/2136967796743430381" : null) };
+    const videoEl = {
+      poster: "https://pbs.twimg.com/amplify_video_thumb/2132494578322448384/img/cover.jpg",
+      getAttribute: () => null,
+      parentElement: null,
+      __reactFiber$xyz: {
+        memoizedProps: {
+          tweet: {
+            rest_id: "9999999999999999999",
+            legacy: {
+              extended_entities: {
+                media: [{
+                  type: "video",
+                  video_info: {
+                    variants: [{ bitrate: 9999999, content_type: "video/mp4", url: "https://video.twimg.com/amplify_video/999/vid/wrong.mp4" }],
+                  },
+                }],
+              },
+            },
+          },
+        },
+        return: {
+          memoizedProps: {
+            tweet: {
+              rest_id: "2136967796743430381",
+              legacy: {
+                extended_entities: {
+                  media: [{
+                    type: "video",
+                    media_url_https: "https://pbs.twimg.com/amplify_video_thumb/2132494578322448384/img/cover.jpg",
+                    video_info: {
+                      duration_millis: 120000,
+                      variants: [
+                        { bitrate: 99999999, content_type: "video/mp4", url: "https://evil.test/hijack.mp4" },
+                        { content_type: "application/x-mpegURL", url: "https://video.twimg.com/amplify_video/2132494578322448384/pl/a.m3u8" },
+                        { bitrate: 832000, content_type: "video/mp4", url: "https://video.twimg.com/amplify_video/2132494578322448384/vid/360.mp4" },
+                        { bitrate: 2176000, content_type: "video/mp4", url: "https://video.twimg.com/amplify_video/2132494578322448384/vid/720.mp4" },
+                      ],
+                    },
+                  }],
+                },
+              },
+            },
+          },
+          return: null,
+        },
+      },
+    };
+    const article = {
+      parentElement: null,
+      querySelectorAll: (sel: string) => (sel === "a[href]" ? [statusLink] : sel === "video" ? [videoEl] : []),
+    };
+    (globalThis as Record<string, unknown>).document = {
+      querySelector: () => null,
+      querySelectorAll: (sel: string) => (sel.includes("article") ? [article] : [videoEl]),
+    };
+
+    const stream = readXVideoStreamInMainWorld("2136967796743430381");
+    expect(stream?.url).toBe("https://video.twimg.com/amplify_video/2132494578322448384/vid/720.mp4");
+    expect(stream?.backupURLs).toEqual(["https://video.twimg.com/amplify_video/2132494578322448384/vid/360.mp4"]);
+    expect(stream?.durationSeconds).toBe(120);
+  });
+
+  it("matches variants by poster media ID when tweet object is not in fiber, and rejects mismatched media IDs", () => {
+    const videoEl = {
+      poster: "https://pbs.twimg.com/amplify_video_thumb/2132494578322448384/img/i6ALekdnXvh6V2cK?format=webp",
+      getAttribute: () => null,
+      parentElement: null,
+      __reactProps$p: {
+        playerProps: {
+          variants: [
+            { bitrate: 5000000, content_type: "video/mp4", url: "https://video.twimg.com/amplify_video/1111111111111111111/vid/other.mp4" },
+            { bitrate: 2176000, content_type: "video/mp4", url: "https://video.twimg.com/amplify_video/2132494578322448384/vid/match.mp4" },
+          ],
+        },
+      },
+    };
+    const statusLink = { getAttribute: (name: string) => (name === "href" ? "/u/status/2136967796743430381" : null) };
+    const article = {
+      parentElement: null,
+      querySelectorAll: (sel: string) => (sel === "a[href]" ? [statusLink] : sel === "video" ? [videoEl] : []),
+    };
+    (globalThis as Record<string, unknown>).document = {
+      querySelector: () => null,
+      querySelectorAll: (sel: string) => (sel.includes("article") ? [article] : [videoEl]),
+    };
+
+    const stream = readXVideoStreamInMainWorld("2136967796743430381");
+    expect(stream?.url).toBe("https://video.twimg.com/amplify_video/2132494578322448384/vid/match.mp4");
+  });
 });
 
 describe("upgraded media descriptors stay contract-valid", () => {
@@ -352,8 +515,27 @@ describe("upgraded media descriptors stay contract-valid", () => {
       },
     };
 
+    const xVideo = {
+      ...base,
+      media: {
+        kind: "directFile",
+        pageURL: "https://x.com/JamesDa55049936/status/2136967796743430381",
+        canonicalURL: "https://x.com/JamesDa55049936/status/2136967796743430381",
+        platform: "x",
+        ephemeralPlaybackURL: "https://video.twimg.com/amplify_video/2132494578322448384/vid/avc1/1236x720/F79jIQLqMCgtRus8.mp4?tag=29",
+        mimeType: "video/mp4",
+        posterURL: "https://pbs.twimg.com/amplify_video_thumb/2132494578322448384/img/i6ALekdnXvh6V2cK.jpg",
+        durationSeconds: 3368.8,
+        transcriptionCapability: "supported",
+        candidateCount: 1,
+        selectionReason: "singleCandidate",
+        playbackState: "playing",
+      },
+    };
+
     expect(validateCapture(xiaohongshu)).toBeNull();
     expect(validateCapture(bilibili)).toBeNull();
+    expect(validateCapture(xVideo)).toBeNull();
     // directFile 一旦带上 failureReason 就自相矛盾，schema 必须拒绝。
     expect(validateCapture({ ...xiaohongshu, media: { ...xiaohongshu.media, failureReason: "blob_or_mse" } }))
       .toBe("CAPTURE_SCHEMA_INVALID");

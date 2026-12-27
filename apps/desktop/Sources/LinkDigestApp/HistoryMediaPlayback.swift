@@ -142,10 +142,10 @@ enum CurrentCaptureMediaPreview {
   private static func failurePresentation(for descriptor: MediaDescriptor) -> RemoteMediaDegradationPresentation {
     let message: String
     let nextAction: String
-    // X 的 blob/MSE 不是死路：App 会用嵌入式推文的公开端点换回直链，在后台把
-    // 视频下下来。下载完成前先如实说「正在获取」，别让用户以为抓失败了——
+    // X / 小红书 / B 站的 blob/MSE 不是死路：App 会在后台通过各自公开/会话端点
+    // 换回直链并把视频下下来。下载完成前先如实说「正在获取」，别让用户以为抓失败了——
     // 这段空窗正是「刚抓进来那几秒显示受限、刷新后才正常」的由来。
-    if descriptor.platform == "x", descriptor.failureReason == .blobOrMSE {
+    if ["x", "xiaohongshu", "bilibili"].contains(descriptor.platform), descriptor.failureReason == .blobOrMSE {
       return .init(
         kindLabel: kindLabel(.browserSessionOnly),
         message: "正在为这条帖子获取视频…",

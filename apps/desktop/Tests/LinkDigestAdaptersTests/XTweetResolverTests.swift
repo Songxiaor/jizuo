@@ -7,6 +7,7 @@ private final class XTweetFixtureResourceFetcher: SafeResourceFetching, @uncheck
   private let lock = NSLock()
   private var seen: [SafeResourceRequest] = []
   private let syndication: Data
+  private let syndicationStatus: Int
   private let graphQL: Data
   private let graphQLStatus: Int
   private let delay: Duration
@@ -14,8 +15,15 @@ private final class XTweetFixtureResourceFetcher: SafeResourceFetching, @uncheck
   private var peak = 0
   var maximumConcurrentRequests: Int { lock.withLock { peak } }
 
-  init(syndication: String, graphQL: String, graphQLStatus: Int = 200, delay: Duration = .zero) {
+  init(
+    syndication: String,
+    syndicationStatus: Int = 200,
+    graphQL: String,
+    graphQLStatus: Int = 200,
+    delay: Duration = .zero
+  ) {
     self.syndication = Data(syndication.utf8)
+    self.syndicationStatus = syndicationStatus
     self.graphQL = Data(graphQL.utf8)
     self.graphQLStatus = graphQLStatus
     self.delay = delay
@@ -30,7 +38,7 @@ private final class XTweetFixtureResourceFetcher: SafeResourceFetching, @uncheck
     let status: Int
     if request.url.host == "cdn.syndication.twimg.com" {
       body = syndication
-      status = 200
+      status = syndicationStatus
     } else if path == "/1.1/guest/activate.json" {
       body = Data(#"{"guest_token":"1234567890123456789"}"#.utf8)
       status = 200
@@ -905,5 +913,143 @@ final class XTweetResolverTests: XCTestCase {
     XCTAssertEqual(tweet.viewCount, 42)
     XCTAssertTrue(tweet.markdownBody.contains("shares: \"5\""))
     XCTAssertFalse(tweet.markdownBody.contains("quote"))
+  }
+
+  func testResolveVideoFallsBackToGraphQLWhenSyndicationReturns403() async throws {
+    let resources = XTweetFixtureResourceFetcher(
+      syndication: #"{"error":"Forbidden."}"#,
+      syndicationStatus: 403,
+      graphQL: """
+      {"data":{"tweetResult":{"result":{
+        "__typename":"Tweet",
+        "core":{"user_results":{"result":{
+          "core":{"name":"路遥","screen_name":"JamesDa55049936"},
+          "legacy":{}
+        }}},
+        "legacy":{
+          "created_at":"Sat Dec 26 23:30:00 +0000 2026",
+          "full_text":"睡前给 Agent 布置了一堆任务 https://t.co/u41y3PxQvc",
+          "extended_entities":{"media":[{
+            "type":"video",
+            "url":"https://t.co/u41y3PxQvc",
+            "media_url_https":"https://pbs.twimg.com/amplify_video_thumb/2132494578322448384/img/cover.jpg",
+            "video_info":{
+              "duration_millis":3368800,
+              "variants":[
+                {"content_type":"application/x-mpegURL","url":"https://video.twimg.com/amplify_video/2132494578322448384/pl/master.m3u8"},
+                {"bitrate":256000,"content_type":"video/mp4","url":"https://video.twimg.com/amplify_video/2132494578322448384/vid/avc1/462x270/low.mp4"},
+                {"bitrate":2176000,"content_type":"video/mp4","url":"https://video.twimg.com/amplify_video/2132494578322448384/vid/avc1/1236x720/high.mp4"},
+                {"bitrate":99999999,"content_type":"video/mp4","url":"https://evil.test/hijack.mp4"}
+              ]
+            }
+          }]}
+        }
+      }}}}
+      """
+    )
+
+    let resolvedMedia = await XTweetResolver(resources: resources)
+      .resolveVideo(tweetID: "2136967796743430381", author: nil)
+    let media = try XCTUnwrap(resolvedMedia)
+    XCTAssertEqual(media.platform, "x")
+    XCTAssertEqual(media.videoURL, "https://video.twimg.com/amplify_video/2132494578322448384/vid/avc1/1236x720/high.mp4")
+    XCTAssertEqual(media.fallbackVideoURLs, ["https://video.twimg.com/amplify_video/2132494578322448384/vid/avc1/462x270/low.mp4"])
+    XCTAssertEqual(media.coverURL, "https://pbs.twimg.com/amplify_video_thumb/2132494578322448384/img/cover.jpg")
+    XCTAssertEqual(media.durationSeconds ?? -1, 3368.8, accuracy: 0.01)
+    XCTAssertEqual(media.author, "路遥")
+    XCTAssertNotNil(resources.requests.first { $0.url.path.hasSuffix("/TweetResultByRestId") })
+  }
+
+  func testResolveTweetFallsBackToGraphQLWithNoteTextQuoteVisibilityWrapperAndMetrics() async throws {
+    let resources = XTweetFixtureResourceFetcher(
+      syndication: #"{"error":"Forbidden."}"#,
+      syndicationStatus: 403,
+      graphQL: """
+      {"data":{"tweetResult":{"result":{
+        "__typename":"TweetWithVisibilityResults",
+        "tweet":{
+          "core":{"user_results":{"result":{
+            "core":{"name":"作者甲","screen_name":"author_a"}
+          }}},
+          "views":{"count":"1226"},
+          "note_tweet":{"note_tweet_results":{"result":{
+            "text":"这是完整长推文正文，参考 https://t.co/doc1",
+            "entity_set":{"urls":[{"url":"https://t.co/doc1","expanded_url":"https://example.com/guide"}]}
+          }}},
+          "legacy":{
+            "created_at":"Sat Dec 26 23:30:00 +0000 2026",
+            "full_text":"截断预览… https://t.co/pic1",
+            "favorite_count":18,
+            "reply_count":4,
+            "retweet_count":3,
+            "bookmark_count":9,
+            "extended_entities":{"media":[{
+              "type":"photo",
+              "url":"https://t.co/pic1",
+              "media_url_https":"https://pbs.twimg.com/media/main.jpg"
+            }]}
+          },
+          "quoted_status_result":{"result":{
+            "rest_id":"2132000000000000000",
+            "core":{"user_results":{"result":{
+              "core":{"name":"被引作者","screen_name":"quoted_u"}
+            }}},
+            "legacy":{
+              "full_text":"引用原话 https://t.co/qpic",
+              "extended_entities":{"media":[{
+                "type":"photo",
+                "url":"https://t.co/qpic",
+                "media_url_https":"https://pbs.twimg.com/media/quoted.jpg"
+              }]}
+            }
+          }}
+        }
+      }}}}
+      """
+    )
+
+    let resolvedTweet = await XTweetResolver(resources: resources).resolveTweet(id: "2136967796743430381")
+    let tweet = try XCTUnwrap(resolvedTweet)
+    XCTAssertEqual(tweet.displayAuthor, "作者甲 (@author_a)")
+    XCTAssertEqual(tweet.canonicalURL, "https://x.com/author_a/status/2136967796743430381")
+    XCTAssertEqual(tweet.publishedAt, "2026-12-26T23:30:00Z")
+    XCTAssertEqual(tweet.text, "这是完整长推文正文，参考 https://example.com/guide")
+    XCTAssertEqual(tweet.photoURLs, ["https://pbs.twimg.com/media/main.jpg"])
+    XCTAssertEqual(tweet.quotedText, "引用原话")
+    XCTAssertEqual(tweet.quotedAuthor, "被引作者 (@quoted_u)")
+    XCTAssertEqual(tweet.quotedPhotoURLs, ["https://pbs.twimg.com/media/quoted.jpg"])
+    XCTAssertEqual(tweet.quotedURL, "https://x.com/quoted_u/status/2132000000000000000")
+    XCTAssertEqual(tweet.likeCount, 18)
+    XCTAssertEqual(tweet.replyCount, 4)
+    XCTAssertEqual(tweet.repostCount, 3)
+    XCTAssertEqual(tweet.bookmarkCount, 9)
+    XCTAssertEqual(tweet.viewCount, 1226)
+  }
+
+  func testLiveResolveXVideoViaGraphQLFallback() async throws {
+    guard let tweetID = ProcessInfo.processInfo.environment["LINKDIGEST_LIVE_X_TWEET_ID"],
+          !tweetID.isEmpty else {
+      throw XCTSkip("Set LINKDIGEST_LIVE_X_TWEET_ID to run live X resolution check")
+    }
+    let fetcher = ProxyAwareWebPageFetcher()
+    let resolver = XTweetResolver(resources: fetcher)
+    let resolvedVideo = await resolver.resolveVideo(tweetID: tweetID, author: nil)
+    let video = try XCTUnwrap(resolvedVideo, "resolveVideo should recover via GraphQL when syndication returns 403")
+    XCTAssertTrue(XTweetResolver.isAllowedVideoURL(video.videoURL), "videoURL=\(video.videoURL)")
+    XCTAssertEqual(video.platform, "x")
+
+    let resolvedTweet = await resolver.resolveTweet(id: tweetID)
+    let tweet = try XCTUnwrap(resolvedTweet, "resolveTweet should recover via GraphQL when syndication returns 403")
+    XCTAssertFalse(tweet.text.isEmpty)
+    XCTAssertNotNil(tweet.video)
+
+    let refresher = SessionMediaRefreshService(resources: fetcher)
+    let descriptor = try await refresher.refresh(
+      platform: "x",
+      sourceURL: "https://x.com/i/status/\(tweetID)"
+    )
+    XCTAssertEqual(descriptor.kind, .directFile)
+    XCTAssertEqual(descriptor.platform, "x")
+    XCTAssertTrue(XTweetResolver.isAllowedVideoURL(descriptor.ephemeralPlaybackURL ?? ""))
   }
 }

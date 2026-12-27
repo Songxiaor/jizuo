@@ -266,6 +266,11 @@ public enum XiaohongshuURL {
               parts[0].lowercased() == "discovery",
               parts[1].lowercased() == "item" {
       candidate = parts[2]
+    } else if parts.count >= 4,
+              parts[0].lowercased() == "user",
+              parts[1].lowercased() == "profile",
+              parts[2].range(of: #"^[0-9a-fA-F]{16,32}$"#, options: .regularExpression) != nil {
+      candidate = parts[3]
     } else {
       candidate = nil
     }

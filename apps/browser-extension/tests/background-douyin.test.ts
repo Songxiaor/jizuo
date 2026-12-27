@@ -1336,8 +1336,8 @@ describe("background douyin item identity lock", () => {
 
   it("selects the only playing modal video before a larger paused candidate", () => {
     vi.stubGlobal("document", modalDocument([
-      { source: "https://media.example.test/playing.mp4", paused: false, rect: { left: 20, top: 20, right: 220, bottom: 120 } },
-      { source: "https://media.example.test/large.mp4", rect: { left: 0, top: 0, right: 900, bottom: 700 } },
+      { source: "https://media.example.test/playing.mp4", paused: false, boundAwemeId: "7655224917603994914", rect: { left: 20, top: 20, right: 220, bottom: 120 } },
+      { source: "https://media.example.test/large.mp4", boundAwemeId: "7655224917603994914", rect: { left: 0, top: 0, right: 900, bottom: 700 } },
     ]));
 
     const result = extractDouyinSingleItemMetaInPage();
@@ -1359,8 +1359,8 @@ describe("background douyin item identity lock", () => {
   it("uses proven active-element interaction before area when nothing is playing", () => {
     const interactionChild = {};
     vi.stubGlobal("document", modalDocument([
-      { source: "https://media.example.test/interacted.mp4", rect: { left: 20, top: 20, right: 220, bottom: 120 }, interactionChild },
-      { source: "https://media.example.test/large.mp4", rect: { left: 0, top: 0, right: 900, bottom: 700 } },
+      { source: "https://media.example.test/interacted.mp4", boundAwemeId: "7655224917603994914", rect: { left: 20, top: 20, right: 220, bottom: 120 }, interactionChild },
+      { source: "https://media.example.test/large.mp4", boundAwemeId: "7655224917603994914", rect: { left: 0, top: 0, right: 900, bottom: 700 } },
     ], interactionChild));
 
     expect(extractDouyinSingleItemMetaInPage()?.mediaDescriptor).toMatchObject({
@@ -1371,8 +1371,8 @@ describe("background douyin item identity lock", () => {
 
   it("selects the largest visible modal video when none is playing or interacted", () => {
     vi.stubGlobal("document", modalDocument([
-      { source: "https://media.example.test/small.mp4", rect: { left: 20, top: 20, right: 220, bottom: 120 } },
-      { source: "https://media.example.test/large.mp4", rect: { left: 100, top: 100, right: 800, bottom: 650 } },
+      { source: "https://media.example.test/small.mp4", boundAwemeId: "7655224917603994914", rect: { left: 20, top: 20, right: 220, bottom: 120 } },
+      { source: "https://media.example.test/large.mp4", boundAwemeId: "7655224917603994914", rect: { left: 100, top: 100, right: 800, bottom: 650 } },
     ]));
 
     expect(extractDouyinSingleItemMetaInPage()?.mediaDescriptor).toMatchObject({
@@ -1385,8 +1385,8 @@ describe("background douyin item identity lock", () => {
 
   it("uses viewport-center distance when visible areas tie", () => {
     vi.stubGlobal("document", modalDocument([
-      { source: "https://media.example.test/edge.mp4", rect: { left: 0, top: 0, right: 200, bottom: 100 } },
-      { source: "https://media.example.test/center.mp4", rect: { left: 400, top: 350, right: 600, bottom: 450 } },
+      { source: "https://media.example.test/edge.mp4", boundAwemeId: "7655224917603994914", rect: { left: 0, top: 0, right: 200, bottom: 100 } },
+      { source: "https://media.example.test/center.mp4", boundAwemeId: "7655224917603994914", rect: { left: 400, top: 350, right: 600, bottom: 450 } },
     ]));
 
     expect(extractDouyinSingleItemMetaInPage()?.mediaDescriptor).toMatchObject({
@@ -1894,6 +1894,7 @@ describe("background douyin item identity lock", () => {
         ephemeralPlaybackURL: "https://v3.douyinvod.com/direct.mp4",
         transcriptionCapability: "supported",
       },
+      mediaIdentityVerified: true,
       } }])
       .mockResolvedValueOnce([{ result: {
         metadata: { publishedAt: "2026-07-20T00:00:00.000Z", stats: { likes: "0", comments: "7" } },
@@ -2132,7 +2133,7 @@ describe("background douyin item identity lock", () => {
       canonicalURL: `https://www.douyin.com/video/${lockedAwemeId}`,
       ephemeralPlaybackURL: "https://cdn.example.test/video-a.mp4",
       transcriptionCapability: "supported",
-    });
+    }, true);
     expect(matched?.ephemeralPlaybackURL).toContain("video-a.mp4");
   });
 
@@ -2147,6 +2148,7 @@ describe("background douyin item identity lock", () => {
         title: "视频 B",
         author: "作者 B",
         description: "正文 B",
+        mediaIdentityVerified: true,
         mediaDescriptor: {
           kind: "directFile",
           platform: "douyin",

@@ -74,6 +74,77 @@ public final class DouyinWKWebViewCaptureService: DouyinWebCapturing {
       }
     }
   }
+  /// 用锚定后的页面状态（`stateSnippet`）调和 DOM 抓取结果：
+  /// 1. 未通过作品身份核验的 DOM `<video>` 地址与时长一律丢弃，绝不把占位/广告播放器当正片；
+  /// 2. 锚定到当前 `awemeID` 的状态地址与时长优先覆盖 DOM 值，避免 2.6 秒占位时长压住正片时长。
+  public static func reconcileRenderedMedia(
+    page: DouyinRenderedPage,
+    stateSnippet: String?,
+    videoIdentityVerified: Bool
+  ) -> DouyinRenderedPage {
+    if page.imageURLs.isEmpty,
+       let stateSnippet, !stateSnippet.isEmpty {
+      let gallery = DouyinPageParser.parseGalleryImageURLs(
+        stateSnippet,
+        pageURL: page.canonicalURL
+      )
+      if !gallery.isEmpty {
+        return DouyinRenderedPage(
+          awemeID: page.awemeID,
+          canonicalURL: page.canonicalURL,
+          title: page.title,
+          description: page.description,
+          author: page.author,
+          publishedAt: page.publishedAt,
+          videoURL: nil,
+          coverURL: page.coverURL,
+          durationSeconds: nil,
+          imageURLs: gallery,
+          likes: page.likes,
+          comments: page.comments,
+          shares: page.shares,
+          collects: page.collects
+        )
+      }
+    }
+
+    let verifiedDOMVideoURL = videoIdentityVerified ? page.videoURL : nil
+    let verifiedDOMDuration = videoIdentityVerified ? page.durationSeconds : nil
+    let parsed: DouyinParsedPage? = if let stateSnippet, !stateSnippet.isEmpty {
+      DouyinPageParser.parseStateSnippet(stateSnippet, pageURL: page.canonicalURL)
+    } else {
+      nil
+    }
+    // DOM `<video src>` 可能是封面图、条目页或未绑定的占位播放器；
+    // 即便已有 https 地址，仍以锚定后的 play_addr 与状态时长为准。
+    let chosen = DouyinPlayableURL.select(
+      primary: parsed?.videoURL,
+      secondary: verifiedDOMVideoURL
+    )
+    let resolvedDuration = parsed?.durationSeconds ?? verifiedDOMDuration
+    let resolvedCover = page.coverURL ?? parsed?.coverURL
+    if chosen != page.videoURL
+        || resolvedDuration != page.durationSeconds
+        || resolvedCover != page.coverURL {
+      return DouyinRenderedPage(
+        awemeID: page.awemeID,
+        canonicalURL: page.canonicalURL,
+        title: page.title,
+        description: page.description,
+        author: page.author,
+        publishedAt: page.publishedAt,
+        videoURL: chosen,
+        coverURL: resolvedCover,
+        durationSeconds: resolvedDuration,
+        imageURLs: page.imageURLs,
+        likes: page.likes,
+        comments: page.comments,
+        shares: page.shares,
+        collects: page.collects
+      )
+    }
+    return page
+  }
 }
 
 @MainActor
@@ -344,14 +415,95 @@ private final class DouyinWKWebViewCaptureSession: NSObject, WKNavigationDelegat
     const viewWidth = window.innerWidth || 0;
     const viewHeight = window.innerHeight || 0;
     const videos = Array.from(document.querySelectorAll('video')).slice(0, 100);
-    let selectedVideo = null;
-    let bestArea = -1;
-    for (const video of videos) {
+    const identityAttributeNames = [
+      'data-aweme-id', 'data-aweme_id', 'data-item-id', 'data-item_id',
+      'data-video-id', 'data-video_id', 'data-modal-id', 'data-group-id'
+    ];
+    const addAwemeIDs = (raw, ids) => {
+      if (!raw) return;
+      const trimmed = String(raw).trim();
+      if (/^\d{8,25}$/.test(trimmed)) ids.add(trimmed);
+      for (const pattern of [
+        /\/(?:video|note|share\/video|share\/note)\/(\d{8,25})(?:\/|$|[?#])/g,
+        /[?&#](?:modal_id|aweme_id|item_id|video_id|group_id)=(\d{8,25})(?:[&#]|$)/g
+      ]) {
+        let match;
+        while ((match = pattern.exec(trimmed)) !== null) {
+          if (match[1]) ids.add(match[1]);
+        }
+      }
+    };
+    const boundedAwemeIDsForVideo = (video) => {
+      let current = video;
+      for (let depth = 0; current && depth < 12; depth += 1) {
+        if (current === document.body || current === document.documentElement) break;
+        const ids = new Set();
+        for (const attr of identityAttributeNames) addAwemeIDs(current.getAttribute(attr), ids);
+        addAwemeIDs(current.getAttribute('href'), ids);
+        const matchingLink = current.querySelector(
+          `a[href*='/video/${awemeID}'],a[href*='modal_id=${awemeID}'],a[href*='aweme_id=${awemeID}']`
+        );
+        addAwemeIDs(matchingLink && matchingLink.getAttribute('href'), ids);
+        const identityLink = current.querySelector(
+          "a[href*='/video/'],a[href*='modal_id='],a[href*='aweme_id=']"
+        );
+        addAwemeIDs(identityLink && identityLink.getAttribute('href'), ids);
+        if (ids.size > 0) return Array.from(ids);
+        current = current.parentElement;
+      }
+      return [];
+    };
+    const videoEntries = videos.map((video) => {
       const rect = video.getBoundingClientRect();
       const width = Math.max(0, Math.min(rect.right, viewWidth) - Math.max(rect.left, 0));
       const height = Math.max(0, Math.min(rect.bottom, viewHeight) - Math.max(rect.top, 0));
-      const area = width * height;
-      if (area > bestArea) { bestArea = area; selectedVideo = video; }
+      return { video, area: width * height, boundIDs: boundedAwemeIDsForVideo(video) };
+    });
+    const identityMatches = videoEntries.filter(
+      (entry) => entry.boundIDs.length > 0 && entry.boundIDs.every((id) => id === awemeID)
+    );
+    let detailContainerMatches = [];
+    if (identityMatches.length === 0) {
+      try {
+        const parsedURL = new URL(href);
+        const host = parsedURL.hostname.toLowerCase();
+        const itemValues = ['modal_id', 'aweme_id', 'item_id', 'video_id', 'group_id']
+          .flatMap((key) => parsedURL.searchParams.getAll(key));
+        const canonicalDetailRoute = (host === 'douyin.com' || host.endsWith('.douyin.com'))
+          && (parsedURL.pathname === `/video/${awemeID}` || parsedURL.pathname === `/video/${awemeID}/`)
+          && itemValues.every((value) => value === awemeID);
+        if (canonicalDetailRoute) {
+          const detailNodes = Array.from(document.querySelectorAll("[data-e2e='video-detail']"));
+          const detailContainer = detailNodes.length === 1 ? detailNodes[0] : null;
+          if (detailContainer) {
+            const containerIDs = new Set();
+            for (const attr of identityAttributeNames) addAwemeIDs(detailContainer.getAttribute(attr), containerIDs);
+            addAwemeIDs(detailContainer.getAttribute('href'), containerIDs);
+            const containerConflict = Array.from(containerIDs).some((id) => id !== awemeID);
+            if (!containerConflict) {
+              const inDetail = videoEntries.filter((entry) => detailContainer.contains(entry.video));
+              const detailConflict = inDetail.some((entry) => entry.boundIDs.some((id) => id !== awemeID));
+              if (inDetail.length === 1 && !detailConflict) {
+                detailContainerMatches = inDetail;
+              }
+            }
+          }
+        }
+      } catch (_) {}
+    }
+    const verifiedPool = identityMatches.length > 0
+      ? identityMatches
+      : detailContainerMatches.length === 1
+        ? detailContainerMatches
+        : [];
+    let selectedVideo = null;
+    let videoIdentityVerified = false;
+    if (verifiedPool.length > 0) {
+      let bestArea = -1;
+      for (const entry of verifiedPool) {
+        if (entry.area > bestArea) { bestArea = entry.area; selectedVideo = entry.video; }
+      }
+      videoIdentityVerified = selectedVideo !== null;
     }
     let videoURL = '';
     let coverURL = '';
@@ -542,6 +694,7 @@ private final class DouyinWKWebViewCaptureSession: NSObject, WKNavigationDelegat
       author,
       publishedAt,
       videoURL: isImagePost ? '' : videoURL,
+      videoIdentityVerified: isImagePost ? false : videoIdentityVerified,
       coverURL,
       imageURLs,
       stateSnippet: isImagePost ? '' : stateSnippet,
@@ -705,6 +858,7 @@ private final class DouyinWKWebViewCaptureSession: NSObject, WKNavigationDelegat
 
     var page = try DouyinWebCapturePolicy.validateJavaScriptResult(dictionary)
     let stateSnippet = dictionary["stateSnippet"] as? String
+    let videoIdentityVerified = dictionary["videoIdentityVerified"] as? Bool ?? false
     if let stateSnippet, !stateSnippet.isEmpty,
        let parsed = DouyinPageParser.parseStatistics(stateSnippet, awemeID: page.awemeID) {
       page = DouyinRenderedPage(
@@ -724,62 +878,11 @@ private final class DouyinWKWebViewCaptureSession: NSObject, WKNavigationDelegat
         collects: parsed.collects ?? page.collects
       )
     }
-    if page.imageURLs.isEmpty,
-       let stateSnippet, !stateSnippet.isEmpty {
-      let gallery = DouyinPageParser.parseGalleryImageURLs(
-        stateSnippet,
-        pageURL: page.canonicalURL
-      )
-      if !gallery.isEmpty {
-        page = DouyinRenderedPage(
-          awemeID: page.awemeID,
-          canonicalURL: page.canonicalURL,
-          title: page.title,
-          description: page.description,
-          author: page.author,
-          publishedAt: page.publishedAt,
-          videoURL: nil,
-          coverURL: page.coverURL,
-          durationSeconds: nil,
-          imageURLs: gallery,
-          likes: page.likes,
-          comments: page.comments,
-          shares: page.shares,
-          collects: page.collects
-        )
-      } else {
-        // DOM `<video src>` 可能是封面图或条目页；即便已有 https 地址，
-        // 仍以锚定后的 play_addr 为准，否则 AVPlayer 会黑屏且时长 --:--。
-        let parsed = DouyinPageParser.parseStateSnippet(
-          stateSnippet,
-          pageURL: page.canonicalURL
-        )
-        let chosen = DouyinPlayableURL.select(
-          primary: parsed?.videoURL,
-          secondary: page.videoURL
-        )
-        if chosen != page.videoURL
-            || (page.durationSeconds == nil && parsed?.durationSeconds != nil)
-            || (page.coverURL == nil && parsed?.coverURL != nil) {
-          page = DouyinRenderedPage(
-            awemeID: page.awemeID,
-            canonicalURL: page.canonicalURL,
-            title: page.title,
-            description: page.description,
-            author: page.author,
-            publishedAt: page.publishedAt,
-            videoURL: chosen,
-            coverURL: page.coverURL ?? parsed?.coverURL,
-            durationSeconds: page.durationSeconds ?? parsed?.durationSeconds,
-            imageURLs: page.imageURLs,
-            likes: page.likes,
-            comments: page.comments,
-            shares: page.shares,
-            collects: page.collects
-          )
-        }
-      }
-    }
+    page = DouyinWKWebViewCaptureService.reconcileRenderedMedia(
+      page: page,
+      stateSnippet: stateSnippet,
+      videoIdentityVerified: videoIdentityVerified
+    )
     if DouyinWebCapturePolicy.renderedCoverURL(page.coverURL, canonicalURL: page.canonicalURL) == nil,
        let stateSnippet, !stateSnippet.isEmpty,
        let cover = DouyinPageParser.parseAnchoredCoverURL(stateSnippet, pageURL: page.canonicalURL) {

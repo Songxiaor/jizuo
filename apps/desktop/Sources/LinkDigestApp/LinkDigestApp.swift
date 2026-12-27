@@ -1705,8 +1705,8 @@ struct MainWindowLaunchGuard: ViewModifier {
           }
         }
         // X 用 MSE 播放，抓取侧只能拿到 blob: 地址，捕获结果因此停在「只能在原
-        // 浏览器会话观看」。用嵌入式推文的公开端点换回真实直链 MP4，再交给既有
-        // 的媒体管线。全程不带 cookie；解析失败就保持原来的诚实提示。
+        // 浏览器会话观看」。用嵌入式推文的公开端点（失效时自动降级匿名 GraphQL）
+        // 换回真实直链 MP4，再交给既有的媒体管线。全程不带 cookie；解析失败就保持原来的诚实提示。
         if let descriptor = value.mediaDescriptor,
            descriptor.platform == "x",
            descriptor.kind == .browserSessionOnly,
@@ -1726,6 +1726,57 @@ struct MainWindowLaunchGuard: ViewModifier {
               pageURL: pageURL
             )
             await historyModel.enqueueAutomaticTranscriptionForNewlyCapturedVideo(taskID: taskID)
+          }
+        }
+        // B 站 SPA 站内切视频时 window.__playinfo__ 可能是旧视频的，扩展会安全放弃并回退
+        // blob_or_mse；这里用既有公开 playurl 刷新器在后台补回可播直链（含伴随音轨）。
+        if let descriptor = value.mediaDescriptor,
+           descriptor.platform == "bilibili",
+           descriptor.kind == .browserSessionOnly,
+           descriptor.failureReason == .blobOrMSE {
+          let pageURL = descriptor.pageURL.isEmpty ? value.document.url : descriptor.pageURL
+          if BilibiliPlaybackRefresher.videoID(from: pageURL) != nil {
+            let taskID = value.taskID
+            let snapshotID = value.snapshotID
+            let author = descriptor.author
+            Task { @MainActor in
+              guard let refreshed = try? await sessionMediaRefreshService.refresh(
+                platform: "bilibili",
+                sourceURL: pageURL,
+                author: author
+              ),
+              let media = CurrentCaptureMediaPreview.favoriteMedia(refreshed) else { return }
+              await historyModel.ingestCapturedMedia(
+                media,
+                taskID: taskID,
+                snapshotID: snapshotID,
+                pageURL: pageURL
+              )
+              await historyModel.enqueueAutomaticTranscriptionForNewlyCapturedVideo(taskID: taskID)
+            }
+          }
+        }
+        // 小红书扩展若未在页面状态里命中流（如弹层状态未水合）而回退 blob_or_mse，
+        // 复用标签页原始 URL（含 xsec_token）通过小红书适配器补回视频直链。
+        if let descriptor = value.mediaDescriptor,
+           descriptor.platform == "xiaohongshu",
+           descriptor.kind == .browserSessionOnly,
+           descriptor.failureReason == .blobOrMSE {
+          let pageURL = descriptor.pageURL.isEmpty ? value.document.url : descriptor.pageURL
+          if let targetURL = URL(string: pageURL), XiaohongshuURL.matches(targetURL) {
+            let taskID = value.taskID
+            let snapshotID = value.snapshotID
+            Task { @MainActor in
+              guard let document = try? await xiaohongshuAdapter.capture(url: targetURL),
+                    let media = document.media else { return }
+              await historyModel.ingestCapturedMedia(
+                media,
+                taskID: taskID,
+                snapshotID: snapshotID,
+                pageURL: pageURL
+              )
+              await historyModel.enqueueAutomaticTranscriptionForNewlyCapturedVideo(taskID: taskID)
+            }
           }
         }
         // Substantive WeChat articles keep their inline images even when they

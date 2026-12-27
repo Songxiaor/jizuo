@@ -24,13 +24,15 @@ export function isXiaohongshuHost(rawURL: string): boolean {
   }
 }
 
-/** Extract a note id from an explore/discovery URL, when present. */
+/** Extract a note id from an explore/discovery/profile-modal URL, when present. */
 export function xiaohongshuNoteID(rawURL: string): string | undefined {
   try {
     const url = new URL(rawURL);
     if (!isXiaohongshuHost(rawURL)) return undefined;
-    // `/explore/{id}` or `/discovery/item/{id}` — a 24-hex ObjectId.
-    const match = url.pathname.match(/\/(?:explore|discovery\/item)\/([0-9a-fA-F]{16,32})/u);
+    // `/explore/{id}`, `/discovery/item/{id}`, or `/user/profile/{uid}/{id}` — a 16-32 hex ObjectId.
+    const match = url.pathname.match(
+      /\/(?:explore|discovery\/item|user\/profile\/[0-9a-fA-F]{16,32})\/([0-9a-fA-F]{16,32})(?:\/|$)/u,
+    );
     return match ? match[1] : undefined;
   } catch {
     return undefined;

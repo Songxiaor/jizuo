@@ -23,6 +23,7 @@ export type DouyinSessionDetailSuccess = {
   ok: true;
   playbackURL: string;
   candidateCount: number;
+  durationSeconds?: number;
 };
 
 export type DouyinSessionDetailFailure = {
@@ -391,7 +392,23 @@ export async function fetchDouyinSessionDetailInMainWorld(
       const blockedHost = rawURLs.map(safeBlockedHost).find((value) => value !== undefined);
       return failure("no_allowed_host", blockedHost);
     }
-    return { ok: true, playbackURL: uniqueAllowed[0]!, candidateCount: uniqueAllowed.length };
+    const parseDurationSeconds = (raw: unknown): number | undefined => {
+      const value = typeof raw === "number"
+        ? raw
+        : typeof raw === "string" && /^\d+(?:\.\d+)?$/u.test(raw.trim())
+          ? Number(raw.trim())
+          : NaN;
+      if (!Number.isFinite(value) || value <= 0) return undefined;
+      const seconds = value > 1000 ? value / 1000 : value;
+      return seconds > 0 && seconds <= 86_400 ? seconds : undefined;
+    };
+    const durationSeconds = parseDurationSeconds(video.duration) ?? parseDurationSeconds(detail.duration);
+    return {
+      ok: true,
+      playbackURL: uniqueAllowed[0]!,
+      candidateCount: uniqueAllowed.length,
+      ...(durationSeconds !== undefined ? { durationSeconds } : {}),
+    };
   } catch {
     return failure("body_unavailable");
   } finally {

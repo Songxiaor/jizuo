@@ -583,4 +583,15 @@ final class XiaohongshuLoginWallTests: XCTestCase {
       """
     XCTAssertNil(XiaohongshuPageParser.parse(html: loginShell))
   }
+
+  func testExtractsNoteIDFromProfileModalURL() throws {
+    let profileNoteURL = try XCTUnwrap(
+      URL(string: "https://www.xiaohongshu.com/user/profile/5f3a1234000000000100abcd/6b27cc7c000000002501efe5?xsec_token=abc")
+    )
+    XCTAssertEqual(XiaohongshuURL.noteID(from: profileNoteURL), "6b27cc7c000000002501efe5")
+    let bareProfileURL = try XCTUnwrap(
+      URL(string: "https://www.xiaohongshu.com/user/profile/5f3a1234000000000100abcd")
+    )
+    XCTAssertNil(XiaohongshuURL.noteID(from: bareProfileURL))
+  }
 }

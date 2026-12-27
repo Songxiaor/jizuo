@@ -198,6 +198,7 @@ public enum MediaDownloadError: Error, Sendable, Equatable {
   case cancelled
   case storageLocationUnavailable
   case unsafeDestination
+  case durationMismatch(actualSeconds: Double, expectedSeconds: Double)
 
   public var userMessage: String {
     switch self {
@@ -213,7 +214,24 @@ public enum MediaDownloadError: Error, Sendable, Equatable {
     case .cancelled: "已取消视频下载。"
     case .storageLocationUnavailable: "视频保存位置不可用，请在设置中重新选择文件夹。"
     case .unsafeDestination: "目标文件不是安全的普通文件，已停止保存。"
+    case let .durationMismatch(actualSeconds, expectedSeconds):
+      "下载到的视频时长异常（实际 \(Self.formatDuration(actualSeconds))，预期 \(Self.formatDuration(expectedSeconds))），疑似抓到占位或广告片段，已放弃保存。请回到原页面重试。"
     }
+  }
+
+  public static func formatDuration(_ seconds: Double) -> String {
+    guard seconds.isFinite, seconds > 0 else { return "0 秒" }
+    if seconds < 60 {
+      return String(format: "%.1f 秒", seconds)
+    }
+    let total = Int(seconds.rounded())
+    let hours = total / 3600
+    let minutes = (total % 3600) / 60
+    let remainder = total % 60
+    if hours > 0 {
+      return String(format: "%d:%02d:%02d（%.0f 秒）", hours, minutes, remainder, seconds)
+    }
+    return String(format: "%d:%02d（%.0f 秒）", minutes, remainder, seconds)
   }
 }
 

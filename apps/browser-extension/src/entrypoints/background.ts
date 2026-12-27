@@ -70,6 +70,11 @@ import {
   xiaohongshuNoteID,
 } from "../content/xiaohongshu";
 import {
+  readXVideoStreamInMainWorld,
+  xCanonicalStatusURL,
+  xStatusTweetID,
+} from "../content/x-video";
+import {
   makeAppError,
   MAX_CAPTURE_PAYLOAD_BYTES,
   normalizeNativeResponse,
@@ -141,6 +146,8 @@ type DouyinInitialStateMetadata = {
   stats?: DouyinEngagementStats;
   /** 图文帖（aweme_type 68）的图片 CDN 地址，视频帖为空。 */
   imageURLs?: string[];
+  /** 精确命中锁定 aweme_id 时的正片时长（秒），用于覆盖可能来自占位播放器的 DOM 时长。 */
+  durationSeconds?: number;
 };
 
 type DouyinInitialStateMetadataAttempt = {
@@ -821,11 +828,14 @@ export function captureEnvelopeForPage(
 
 /**
  * Accept media metadata only when every identity in the atomic page snapshot
- * names the same video as its text/canonical metadata.
+ * names the same video as its text/canonical metadata. A DOM `directFile`/`hls`
+ * without verified locked-item identity proof is downgraded to a recoverable
+ * failure so an unverified placeholder/ad URL is never forwarded to the app.
  */
 export function mediaHitForLockedDouyinItem(
   lockedAwemeId: string,
   mediaHit: DouyinMediaHit | undefined,
+  identityVerified = false,
 ): DouyinMediaHit | undefined {
   if (!mediaHit || !lockedAwemeId) return undefined;
   const returnedIds = [
@@ -833,15 +843,29 @@ export function mediaHitForLockedDouyinItem(
     detectDouyinAwemeIdFromURL(mediaHit.canonicalURL)?.awemeId,
   ].filter((value): value is string => Boolean(value));
   if (returnedIds.length === 0) return undefined;
-  return returnedIds.every((value) => value === lockedAwemeId)
-    ? mediaHit
-    : undefined;
+  if (!returnedIds.every((value) => value === lockedAwemeId)) return undefined;
+  if ((mediaHit.kind === "directFile" || mediaHit.kind === "hls") && !identityVerified) {
+    return {
+      kind: "unsupported",
+      pageURL: mediaHit.pageURL,
+      canonicalURL: mediaHit.canonicalURL,
+      platform: "douyin",
+      transcriptionCapability: "unavailable",
+      failureReason: "multiple_candidates",
+      ...(mediaHit.candidateCount !== undefined ? { candidateCount: mediaHit.candidateCount } : {}),
+      selectionReason: "ambiguous",
+      playbackState: "unknown",
+      ...(mediaHit.author ? { author: mediaHit.author } : {}),
+    };
+  }
+  return mediaHit;
 }
 
 /**
  * DOM video selection can fail (multi-player feeds, not loaded yet) while the
  * tab URL already locks a single aweme. Playback recovery from page state /
  * same-origin detail is safe for these misses; DRM and unknown formats are not.
+ * A DOM `directFile`/`hls` without proven locked-item identity MUST recover.
  */
 const recoverableDouyinMediaFailures = new Set<NonNullable<MediaDescriptor["failureReason"]>>([
   "blob_or_mse",
@@ -853,6 +877,7 @@ const recoverableDouyinMediaFailures = new Set<NonNullable<MediaDescriptor["fail
 
 export function needsDouyinPlaybackRecovery(
   descriptor: DouyinMediaHit | undefined,
+  identityVerified = false,
 ): boolean {
   if (!descriptor) return true;
   if (
@@ -861,7 +886,7 @@ export function needsDouyinPlaybackRecovery(
     && descriptor.ephemeralPlaybackURL.length > 0
     && !descriptor.failureReason
   ) {
-    return false;
+    return !identityVerified;
   }
   return descriptor.failureReason != null
     && recoverableDouyinMediaFailures.has(descriptor.failureReason);
@@ -872,6 +897,7 @@ export function buildDouyinPlaybackUpgrade(
   lockedDescriptor: DouyinMediaHit | undefined,
   playbackURL: string,
   candidateCount: number,
+  recoveredDurationSeconds?: number,
 ): DouyinMediaHit {
   const canonicalURL = lockedDescriptor?.canonicalURL
     ?? `https://www.douyin.com/video/${lockedAwemeId}`;
@@ -886,6 +912,13 @@ export function buildDouyinPlaybackUpgrade(
         transcriptionCapability: "unavailable" as const,
       };
   delete persistentDescriptor.failureReason;
+  const validRecoveredDuration =
+    typeof recoveredDurationSeconds === "number"
+    && Number.isFinite(recoveredDurationSeconds)
+    && recoveredDurationSeconds > 0
+    && recoveredDurationSeconds <= 86_400
+      ? recoveredDurationSeconds
+      : undefined;
   return {
     ...persistentDescriptor,
     kind: "directFile",
@@ -896,6 +929,7 @@ export function buildDouyinPlaybackUpgrade(
     mimeType: "video/mp4",
     transcriptionCapability: "supported",
     candidateCount,
+    ...(validRecoveredDuration !== undefined ? { durationSeconds: validRecoveredDuration } : {}),
   };
 }
 
@@ -903,8 +937,9 @@ export function upgradedDouyinSessionDescriptor(
   lockedAwemeId: string,
   lockedDescriptor: DouyinMediaHit | undefined,
   result: DouyinSessionDetailSuccess | undefined,
+  identityVerified = false,
 ): DouyinMediaHit | undefined {
-  if (!needsDouyinPlaybackRecovery(lockedDescriptor)
+  if (!needsDouyinPlaybackRecovery(lockedDescriptor, identityVerified)
       || result?.ok !== true
       || !Number.isInteger(result.candidateCount)
       || result.candidateCount < 1
@@ -917,6 +952,7 @@ export function upgradedDouyinSessionDescriptor(
     lockedDescriptor,
     result.playbackURL,
     result.candidateCount,
+    result.durationSeconds,
   );
 }
 
@@ -924,8 +960,9 @@ async function tryDouyinSessionDetail(
   tabId: number,
   lockedAwemeId: string,
   lockedDescriptor: DouyinMediaHit | undefined,
-): Promise<{ media?: DouyinMediaHit; diagnostic?: DouyinSessionDiagnostic }> {
-  if (!needsDouyinPlaybackRecovery(lockedDescriptor)) return {};
+  identityVerified = false,
+): Promise<{ media?: DouyinMediaHit; diagnostic?: DouyinSessionDiagnostic; hasRecoveredDuration?: boolean }> {
+  if (!needsDouyinPlaybackRecovery(lockedDescriptor, identityVerified)) return {};
   try {
     const results = await browser.scripting.executeScript({
       target: { tabId, frameIds: [0] },
@@ -937,8 +974,15 @@ async function tryDouyinSessionDetail(
     const diagnostic = safeDouyinSessionDiagnostic(result);
     if (diagnostic) return { diagnostic };
     if (result?.ok !== true) return { diagnostic: { code: "body_unavailable" } };
-    const media = upgradedDouyinSessionDescriptor(lockedAwemeId, lockedDescriptor, result);
-    if (media) return { media };
+    const media = upgradedDouyinSessionDescriptor(lockedAwemeId, lockedDescriptor, result, identityVerified);
+    if (media) {
+      const hasRecoveredDuration =
+        typeof result.durationSeconds === "number"
+        && Number.isFinite(result.durationSeconds)
+        && result.durationSeconds > 0
+        && result.durationSeconds <= 86_400;
+      return { media, hasRecoveredDuration };
+    }
     const blockedHost = safeBlockedHostFromURL(result.playbackURL);
     return {
       diagnostic: {
@@ -962,7 +1006,7 @@ async function tryDouyinSessionDetail(
  */
 export function extractDouyinPlaybackFromInitialStateInMainWorld(
   lockedAwemeId: string,
-): { ok: true; playbackURL: string; candidateCount: number } | { ok: false } {
+): { ok: true; playbackURL: string; candidateCount: number; durationSeconds?: number } | { ok: false } {
   const validID = (value: unknown): value is string =>
     typeof value === "string" && /^\d{8,25}$/u.test(value);
   if (!validID(lockedAwemeId)) return { ok: false };
@@ -1068,9 +1112,20 @@ export function extractDouyinPlaybackFromInitialStateInMainWorld(
     return typeof id === "string" && id === lockedAwemeId;
   };
 
+  const parseDurationSeconds = (raw: unknown): number | undefined => {
+    const value = typeof raw === "number"
+      ? raw
+      : typeof raw === "string" && /^\d+(?:\.\d+)?$/u.test(raw.trim())
+        ? Number(raw.trim())
+        : NaN;
+    if (!Number.isFinite(value) || value <= 0) return undefined;
+    const seconds = value > 1000 ? value / 1000 : value;
+    return seconds > 0 && seconds <= 86_400 ? seconds : undefined;
+  };
+
   const tryAweme = (
     candidate: unknown,
-  ): { ok: true; playbackURL: string; candidateCount: number } | null => {
+  ): { ok: true; playbackURL: string; candidateCount: number; durationSeconds?: number } | null => {
     if (!candidate || typeof candidate !== "object") return null;
     const record = candidate as Record<string, unknown>;
     if (!matchesAweme(record)) return null;
@@ -1081,7 +1136,16 @@ export function extractDouyinPlaybackFromInitialStateInMainWorld(
       if (normalized && !allowed.includes(normalized)) allowed.push(normalized);
     }
     if (allowed.length > 0) {
-      return { ok: true, playbackURL: allowed[0]!, candidateCount: allowed.length };
+      const video = record.video && typeof record.video === "object"
+        ? record.video as Record<string, unknown>
+        : undefined;
+      const durationSeconds = parseDurationSeconds(video?.duration) ?? parseDurationSeconds(record.duration);
+      return {
+        ok: true,
+        playbackURL: allowed[0]!,
+        candidateCount: allowed.length,
+        ...(durationSeconds !== undefined ? { durationSeconds } : {}),
+      };
     }
     return null;
   };
@@ -1367,6 +1431,19 @@ export function extractDouyinMetadataWithDiagnosticInMainWorld(
       if (parsed.collects === undefined && collects !== undefined) parsed.collects = collects;
       if (Object.keys(parsed).length > 0) result.stats = parsed;
     }
+    if (result.durationSeconds === undefined) {
+      const videoObj = objectAt(["video"]);
+      const rawDuration = firstDefined(videoObj, ["duration"]) ?? firstDefined(candidate, ["duration"]);
+      const parsedDuration = typeof rawDuration === "number"
+        ? rawDuration
+        : typeof rawDuration === "string" && /^\d+(?:\.\d+)?$/u.test(rawDuration.trim())
+          ? Number(rawDuration.trim())
+          : NaN;
+      if (Number.isFinite(parsedDuration) && parsedDuration > 0) {
+        const seconds = parsedDuration > 1000 ? parsedDuration / 1000 : parsedDuration;
+        if (seconds > 0 && seconds <= 86_400) result.durationSeconds = seconds;
+      }
+    }
     // 图文帖（aweme_type 68）的图片：抖音有两种水合形态——顶层 `images`
     // 或 `image_post_info.images` / `imagePostInfo.images`；每张图的地址是
     // `url_list` / `urlList`（带签名的 douyinpic CDN）。仅在首次命中时读取。
@@ -1557,8 +1634,9 @@ async function tryDouyinInitialState(
   tabId: number,
   lockedAwemeId: string,
   lockedDescriptor: DouyinMediaHit | undefined,
-): Promise<{ media?: DouyinMediaHit }> {
-  if (!needsDouyinPlaybackRecovery(lockedDescriptor)) return {};
+  identityVerified = false,
+): Promise<{ media?: DouyinMediaHit; hasRecoveredDuration?: boolean }> {
+  if (!needsDouyinPlaybackRecovery(lockedDescriptor, identityVerified)) return {};
   try {
     const results = await browser.scripting.executeScript({
       target: { tabId, frameIds: [0] },
@@ -1566,16 +1644,28 @@ async function tryDouyinInitialState(
       func: extractDouyinPlaybackFromInitialStateInMainWorld,
       args: [lockedAwemeId],
     });
-    const result = results[0]?.result as { ok: true; playbackURL: string; candidateCount: number } | { ok: false } | undefined;
+    const result = results[0]?.result as {
+      ok: true;
+      playbackURL: string;
+      candidateCount: number;
+      durationSeconds?: number;
+    } | { ok: false } | undefined;
     if (!result?.ok) return {};
     if (!isAllowedDouyinPlaybackURL(result.playbackURL)) return {};
+    const hasRecoveredDuration =
+      typeof result.durationSeconds === "number"
+      && Number.isFinite(result.durationSeconds)
+      && result.durationSeconds > 0
+      && result.durationSeconds <= 86_400;
     return {
       media: buildDouyinPlaybackUpgrade(
         lockedAwemeId,
         lockedDescriptor,
         result.playbackURL,
         result.candidateCount,
+        result.durationSeconds,
       ),
+      hasRecoveredDuration,
     };
   } catch {
     return {};
@@ -1620,9 +1710,11 @@ export async function captureDouyinSingleItemAttempt(tabId: number, tabURL: stri
   let publishedAt = meta?.publishedAt;
   const description = meta?.description || "";
 
+  const mediaIdentityVerified = meta?.mediaIdentityVerified === true;
   let mediaHit = mediaHitForLockedDouyinItem(
     awemeId,
     meta?.mediaDescriptor,
+    mediaIdentityVerified,
   );
 
   // Strategy: try __INITIAL_STATE__ first (no network needed), then API fallback.
@@ -1631,14 +1723,17 @@ export async function captureDouyinSingleItemAttempt(tabId: number, tabURL: stri
   // already in the page, so it does not count as cookie use.
   let diagnostic: DouyinSessionDiagnostic | undefined;
   let usedSessionDetail = false;
-  const stateResult = await tryDouyinInitialState(tabId, awemeId, mediaHit);
+  let recoveredDurationFromPlayback = false;
+  const stateResult = await tryDouyinInitialState(tabId, awemeId, mediaHit, mediaIdentityVerified);
   if (stateResult.media) {
     mediaHit = stateResult.media;
+    recoveredDurationFromPlayback = stateResult.hasRecoveredDuration === true;
   } else {
-    const sessionDetail = await tryDouyinSessionDetail(tabId, awemeId, mediaHit);
+    const sessionDetail = await tryDouyinSessionDetail(tabId, awemeId, mediaHit, mediaIdentityVerified);
     if (sessionDetail.media) {
       mediaHit = sessionDetail.media;
       usedSessionDetail = true;
+      recoveredDurationFromPlayback = sessionDetail.hasRecoveredDuration === true;
     }
     if (sessionDetail.diagnostic) diagnostic = sessionDetail.diagnostic;
   }
@@ -1646,9 +1741,11 @@ export async function captureDouyinSingleItemAttempt(tabId: number, tabURL: stri
   const usedCookie = usedSessionDetail;
 
   if (mediaHit?.author) author = mediaHit.author;
-  // 换成 SSR / 接口拿到的播放信息后，页面上已读到的时长不能丢（2026-09-29 弹窗实测：
-  // 抖音视频卡片没有时长）。
-  const domDuration = meta?.mediaDescriptor?.durationSeconds;
+  // 换成 SSR / 接口拿到的播放信息后，若恢复结果没带正片时长，才回退使用已验证的 DOM 时长；
+  // 绝不把未验证占位 <video> 的 2.6 秒时长保留到正片上。
+  const domDurationTrusted = mediaIdentityVerified
+    || (meta?.mediaDescriptor?.kind !== "directFile" && meta?.mediaDescriptor?.kind !== "hls");
+  const domDuration = domDurationTrusted ? meta?.mediaDescriptor?.durationSeconds : undefined;
   if (mediaHit && !mediaHit.durationSeconds && typeof domDuration === "number" && domDuration > 0) {
     mediaHit = { ...mediaHit, durationSeconds: domDuration };
   }
@@ -1684,6 +1781,17 @@ export async function captureDouyinSingleItemAttempt(tabId: number, tabURL: stri
     // 只保留 https 的 douyinpic 图片；App 侧下载已带 douyin Referer。
     if (imageURLs.length === 0 && Array.isArray(ssr?.imageURLs)) {
       imageURLs = ssr.imageURLs.filter(allowedImageURL).slice(0, 30);
+    }
+    // 精确命中当前 aweme_id 的 SSR/Fiber 正片时长覆盖 DOM 时长（除非播放恢复已提供正片时长）。
+    if (
+      mediaHit
+      && !recoveredDurationFromPlayback
+      && typeof ssr?.durationSeconds === "number"
+      && Number.isFinite(ssr.durationSeconds)
+      && ssr.durationSeconds > 0
+      && ssr.durationSeconds <= 86_400
+    ) {
+      mediaHit = { ...mediaHit, durationSeconds: ssr.durationSeconds };
     }
   } catch {
     // MAIN world injection may fail on restricted pages — DOM stats are enough.
@@ -1853,6 +1961,33 @@ async function upgradeBrowserSessionMedia(
           mimeType: stream.mimeType,
           ...(stream.durationSeconds ? { durationSeconds: stream.durationSeconds } : {}),
           ...(stream.expiresAt ? { expiresAt: stream.expiresAt } : {}),
+        },
+      };
+    }
+
+    const tweetID = xStatusTweetID(tabURL);
+    if (tweetID) {
+      const results = await browser.scripting.executeScript({
+        target: { tabId, frameIds: [0] },
+        world: "MAIN",
+        func: readXVideoStreamInMainWorld,
+        args: [tweetID],
+      });
+      const stream = results[0]?.result as
+        | ReturnType<typeof readXVideoStreamInMainWorld>
+        | undefined;
+      if (!stream?.url) return page;
+      return {
+        ...page,
+        mediaDescriptor: {
+          ...base,
+          canonicalURL: detected?.canonicalURL ?? xCanonicalStatusURL(tabURL),
+          platform: "x",
+          ephemeralPlaybackURL: stream.url,
+          mimeType: "video/mp4",
+          ...(stream.posterURL ? { posterURL: stream.posterURL } : {}),
+          ...(stream.durationSeconds ? { durationSeconds: stream.durationSeconds } : {}),
+          ...(detected?.author ? { author: detected.author } : {}),
         },
       };
     }

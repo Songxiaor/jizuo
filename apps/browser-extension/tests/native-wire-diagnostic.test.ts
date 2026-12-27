@@ -92,7 +92,7 @@ describe("native wire excludes popup-only metadata diagnostics", () => {
       return [{ result: {
         awemeId: id, title: "ordinary page title", author: null, description: current.text,
         pageURL: `https://www.douyin.com/video/${id}`, metadataDiagnostic: metadataDiagnostic(),
-        ...("media" in current ? { mediaDescriptor: current.media } : {}),
+        ...("media" in current ? { mediaDescriptor: current.media, mediaIdentityVerified: true } : {}),
       } }];
     });
     const sent: unknown[] = [];
