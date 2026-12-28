@@ -1026,6 +1026,17 @@ final class XTweetResolverTests: XCTestCase {
     XCTAssertEqual(tweet.viewCount, 1226)
   }
 
+  func testDecodesHTMLEntitiesInTweetTextSinglePass() {
+    XCTAssertEqual(
+      XTweetResolver.decodingTweetHTMLEntities("Architect &amp; 500+ more &lt;v2&gt; &quot;free&quot;"),
+      "Architect & 500+ more <v2> \"free\""
+    )
+    XCTAssertEqual(
+      XTweetResolver.decodingTweetHTMLEntities("literal &amp;lt;tag&amp;gt;"),
+      "literal &lt;tag&gt;"
+    )
+  }
+
   func testLiveResolveXVideoViaGraphQLFallback() async throws {
     guard let tweetID = ProcessInfo.processInfo.environment["LINKDIGEST_LIVE_X_TWEET_ID"],
           !tweetID.isEmpty else {

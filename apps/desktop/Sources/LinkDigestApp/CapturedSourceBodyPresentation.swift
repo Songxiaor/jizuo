@@ -164,14 +164,209 @@ enum CapturedSourceBodyPresentation {
     return pieces
   }
 
+  /// 清洗历史遗留或降级 DOM 抓入的 X 帖子头尾界面杂项（开头孤立的「昵称 + @handle」及末尾
+  /// 「时间 · 浏览 · 查看引用 · 回复 @handle」），避免未重抓的旧快照把页面控件印成正文。
+  static func cleaningDegradedXDOMBody(_ markdown: String, platform: String) -> String {
+    guard platform == "x" else { return markdown }
+    let commentHeadingRange = markdown.range(
+      of: #"\n## 评论(?:与回复)?（[^\n]*）"#,
+      options: .regularExpression
+    )
+    let articlePart = commentHeadingRange.map { String(markdown[..<$0.lowerBound]) } ?? markdown
+    let commentTail = commentHeadingRange.map { String(markdown[$0.lowerBound...]) } ?? ""
+
+    var lines = articlePart.components(separatedBy: "\n")
+
+    // 1. 剥离顶部的「昵称 \n+ @handle」两行作者头（仅当第二条非空行是纯 @handle 时才动）。
+    var nonEmptyIndices: [Int] = []
+    for (idx, line) in lines.enumerated() {
+      if !line.trimmingCharacters(in: .whitespaces).isEmpty {
+        nonEmptyIndices.append(idx)
+        if nonEmptyIndices.count == 3 { break }
+      }
+    }
+    if nonEmptyIndices.count >= 3 {
+      let first = lines[nonEmptyIndices[0]].trimmingCharacters(in: .whitespaces)
+      let second = lines[nonEmptyIndices[1]].trimmingCharacters(in: .whitespaces)
+      let isHandle = second.range(of: #"^@[A-Za-z0-9_]{1,15}$"#, options: .regularExpression) != nil
+      let isShortDisplayName = (1...40).contains(first.count)
+        && !first.hasPrefix("#")
+        && !first.hasPrefix("![")
+        && !first.hasPrefix("<!--")
+        && !first.contains("。") && !first.contains("！") && !first.contains("？")
+      if isHandle && isShortDisplayName {
+        lines.removeSubrange(0...nonEmptyIndices[1])
+        while lines.first?.trimmingCharacters(in: .whitespaces).isEmpty == true {
+          lines.removeFirst()
+        }
+      }
+    }
+
+    // 2. 剥离底部的页面时间、浏览数、查看引用、回复框占位文字。
+    func isXFooterNoiseLine(_ trimmed: String) -> Bool {
+      if ["浏览", "查看引用", "查看帖子分析", "翻译帖子", "显示原文"].contains(trimmed) {
+        return true
+      }
+      if trimmed.range(of: #"^回复\s+@[A-Za-z0-9_]{1,15}\s*$"#, options: .regularExpression) != nil {
+        return true
+      }
+      if trimmed.range(
+        of: #"^(?:(?:上午|下午|凌晨|中午|晚上)\s*)?\d{1,2}:\d{2}\s*[·•]\s*\d{4}年\d{1,2}月\d{1,2}日[·•]?\s*$"#,
+        options: .regularExpression
+      ) != nil {
+        return true
+      }
+      if trimmed.range(
+        of: #"^[\d.,]+\s*[万亿KkMm]?(?:\s*(?:次)?(?:浏览|Views?))?$"#,
+        options: [.regularExpression, .caseInsensitive]
+      ) != nil {
+        return true
+      }
+      return false
+    }
+
+    var strippedFooterAction = false
+    while let lastIdx = lines.lastIndex(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) {
+      let candidate = lines[lastIdx].trimmingCharacters(in: .whitespaces)
+      // 纯数字行（「1.8万」「1,226」）只有在确实已经剥到页脚控件后才跟着剥，避免误删正文结尾数字。
+      let isBareNumber = candidate.range(of: #"^[\d.,]+\s*[万亿KkMm]?$"#, options: .regularExpression) != nil
+      if isBareNumber && !strippedFooterAction { break }
+      guard isXFooterNoiseLine(candidate) else { break }
+      if !isBareNumber { strippedFooterAction = true }
+      lines.removeSubrange(lastIdx..<lines.count)
+    }
+
+    let cleanedArticle = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !cleanedArticle.isEmpty else { return markdown }
+    return commentTail.isEmpty ? cleanedArticle : cleanedArticle + commentTail
+  }
+
+  /// 小红书 / 抖音多图图文笔记：配文后紧跟 2 张以上连续配图、且文中没有穿插图时，
+  /// 把图集提到配文上方（对齐图文笔记「先看图集画廊、再读配文」的阅读直觉）；
+  /// 单图、视频作品、X 推文与公众号穿插配图保持原位不动。
+  static func hoistingSocialNoteGallery(
+    _ markdown: String,
+    platform: String,
+    hasVideo: Bool = false
+  ) -> String {
+    guard !hasVideo, ["xiaohongshu", "douyin"].contains(platform) else { return markdown }
+    let commentRange = markdown.range(
+      of: #"\n## 评论(?:与回复)?（[^\n]*）"#,
+      options: .regularExpression
+    )
+    let mainPart = commentRange.map { String(markdown[..<$0.lowerBound]) } ?? markdown
+    let commentTail = commentRange.map { String(markdown[$0.lowerBound...]) } ?? ""
+
+    let lines = mainPart.components(separatedBy: "\n")
+    var trailingImages: [String] = []
+    var cursor = lines.count - 1
+    while cursor >= 0 {
+      let trimmed = lines[cursor].trimmingCharacters(in: .whitespaces)
+      if trimmed.isEmpty {
+        cursor -= 1
+        continue
+      }
+      if isImageOnlyLine(trimmed) {
+        trailingImages.insert(trimmed, at: 0)
+        cursor -= 1
+        continue
+      }
+      break
+    }
+    guard trailingImages.count >= 2, cursor >= 0 else { return markdown }
+    let prosePart = lines[0...cursor].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !prosePart.isEmpty else { return markdown }
+    // 若前面正文中已穿插了图片，说明作者按段落排了图，绝不打乱。
+    let hasEarlierImage = lines[0...cursor].contains { line in
+      let trimmed = line.trimmingCharacters(in: .whitespaces)
+      return !trimmed.isEmpty && (isImageOnlyLine(trimmed) || trimmed.contains("!["))
+    }
+    guard !hasEarlierImage else { return markdown }
+
+    let gallery = trailingImages.joined(separator: "\n\n")
+    let reordered = "\(gallery)\n\n\(prosePart)"
+    return commentTail.isEmpty ? reordered : reordered + commentTail
+  }
+
+  private static let keycapMarkers: [String] = [
+    "1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "0️⃣", "🔟",
+    "1⃣", "2⃣", "3⃣", "4⃣", "5⃣", "6⃣", "7⃣", "8⃣", "9⃣", "0⃣",
+  ]
+  private static let circledMarkers: [String] = [
+    "①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩", "⑪", "⑫",
+  ]
+
+  /// 将挤在同一行里的多个圈号 / 按键数字 / 菱形要点（如抖音「重点分析四个指标① 权益乘数…② 有息…」
+  /// 或 B 站「◆模型提供：… ◆模型改造：…」）拆成独立行，供后续列表/要点排版识别。
+  static func splittingInlineEnumerations(_ markdown: String) -> String {
+    var fence: String?
+    var output: [String] = []
+    let markerGroups: [[String]] = [circledMarkers, keycapMarkers, ["◆"]]
+
+    func splitLine(_ line: String, markers: [String]) -> String {
+      var hitCount = 0
+      var search = line[...]
+      while !search.isEmpty {
+        if let matched = markers.first(where: { search.hasPrefix($0) }) {
+          hitCount += 1
+          search = search.dropFirst(matched.count)
+        } else {
+          search = search.dropFirst()
+        }
+      }
+      guard hitCount >= 2 else { return line }
+      var built = ""
+      var cursor = line[...]
+      while !cursor.isEmpty {
+        if let matched = markers.first(where: { cursor.hasPrefix($0) }) {
+          let trimmedBuilt = built.replacingOccurrences(of: #"[ \t]+$"#, with: "", options: .regularExpression)
+          if !trimmedBuilt.isEmpty && !trimmedBuilt.hasSuffix("\n") {
+            built = trimmedBuilt + "\n"
+          }
+          built += matched
+          cursor = cursor.dropFirst(matched.count)
+        } else if let ch = cursor.first {
+          built.append(ch)
+          cursor = cursor.dropFirst()
+        }
+      }
+      return built
+    }
+
+    for line in markdown.components(separatedBy: "\n") {
+      let trimmed = line.trimmingCharacters(in: .whitespaces)
+      if let active = fence {
+        output.append(line)
+        if trimmed.hasPrefix(active) { fence = nil }
+        continue
+      }
+      if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
+        fence = String(trimmed.prefix(while: { $0 == trimmed.first }))
+        output.append(line)
+        continue
+      }
+      var expanded = line
+      for group in markerGroups {
+        expanded = expanded
+          .components(separatedBy: "\n")
+          .map { splitLine($0, markers: group) }
+          .joined(separator: "\n")
+      }
+      output.append(expanded)
+    }
+    return output.joined(separator: "\n")
+  }
+
   /// Social captions use author-entered line breaks, not prose line wrapping.
   /// Mark those lines as Markdown hard breaks; fenced code remains byte-for-byte intact.
   static func preservingCaptionParagraphs(_ markdown: String, platform: String) -> String {
     // 推文（2026-10-01 加入）：作者按行写的要点，Markdown 会把单换行并成一段。
     let keepsLineBreaks = ["xiaohongshu", "douyin", "bilibili", "x"].contains(platform)
+    let prepared = keepsLineBreaks ? splittingInlineEnumerations(markdown) : markdown
+    let rawLines = prepared.components(separatedBy: "\n")
     var fence: String?
     var result: [String] = []
-    for line in markdown.components(separatedBy: "\n") {
+    for (lineIndex, line) in rawLines.enumerated() {
       let trimmed = line.trimmingCharacters(in: .whitespaces)
       if let active = fence {
         result.append(line)
@@ -183,9 +378,12 @@ enum CapturedSourceBodyPresentation {
         result.append(line)
         continue
       }
-      // 「• 两阶段过滤」这类用符号写的要点不是 Markdown 列表，几行会被并成一段、
+      // 「• 两阶段过滤」「◆模型提供」这类用符号写的要点不是 Markdown 列表，几行会被并成一段、
       // 符号夹在句子中间（2026-10-01 走查）。转成真正的列表项，每条一行。
       if let item = Self.symbolBulletItem(trimmed) {
+        if keepsLineBreaks, !(result.last.map(Self.isMarkdownListLine) ?? false) {
+          Self.closeParagraph(&result)
+        }
         result.append("- " + item)
         continue
       }
@@ -194,22 +392,37 @@ enum CapturedSourceBodyPresentation {
         continue
       }
       // 社交平台配文的排法（2026-10-03 Syc：「一整堵墙，没有任何阅读观感」）。
-      //
-      // 原来每一行都只是硬换行：十几行等距排下来，没有段落，序号挤在行首，
-      // 「————」印成一串字。现在按作者分行的意图分三种：
-      // - 序号行（「1.帮我…」「2、…」）转成真正的编号列表，折行挂在文字下面；
-      // - 只有横线的行画成分隔线；
-      // - 普通行：一句话说完了（句末标点或够长）就分段，留出段距；没说完的短行
-      //   （「沉静之旅」「#话题」这类）仍然硬换行连在一起，不被拆得七零八落。
       let previousIsListItem = result.last.map(Self.isMarkdownListLine) ?? false
       if Self.isSeparatorLine(trimmed) {
         Self.closeParagraph(&result)
         result.append(contentsOf: ["---", ""])
         continue
       }
+      // 「1️⃣ …」「① …」一级大点：前头必起新段，序号后补齐空格，不与上一行冒号粘连。
+      if let major = Self.majorPointLine(trimmed) {
+        Self.closeParagraph(&result)
+        result.append(contentsOf: [major, ""])
+        continue
+      }
       if let item = Self.numberedCaptionItem(trimmed) {
         if !previousIsListItem { Self.closeParagraph(&result) }
         result.append(item)
+        continue
+      }
+      // 连续两条以上「XXX传送门：网址」「XXX地址：网址」聚合成整齐的无序列表，避免长短不一导致段距忽大忽小。
+      if Self.isPortalLinkLine(trimmed) {
+        let prevIsPortal = lineIndex > 0 && Self.isPortalLinkLine(rawLines[lineIndex - 1].trimmingCharacters(in: .whitespaces))
+        let nextIsPortal = lineIndex + 1 < rawLines.count && Self.isPortalLinkLine(rawLines[lineIndex + 1].trimmingCharacters(in: .whitespaces))
+        if prevIsPortal || nextIsPortal {
+          if !previousIsListItem { Self.closeParagraph(&result) }
+          result.append("- " + trimmed)
+          continue
+        }
+      }
+      // 末尾纯多话题标签行（「#声湃 #Claude #Anthropic」）：独立成尾段，不黏在正文最后一句后面。
+      if Self.isMultiHashtagTailLine(trimmed) {
+        Self.closeParagraph(&result)
+        result.append(contentsOf: [trimmed, ""])
         continue
       }
       if previousIsListItem { result.append("") }
@@ -273,7 +486,43 @@ enum CapturedSourceBodyPresentation {
     return trimmed.count >= 28
   }
 
-  private static let bulletSymbols: [Character] = ["•", "·", "●", "▪", "◦", "‧", "・"]
+  private static let bulletSymbols: [Character] = ["•", "·", "●", "▪", "◦", "‧", "・", "◆", "◇", "▸", "▹"]
+
+  /// 「1️⃣X书签…」→「1️⃣ X书签…」，「①权益乘数…」→「① 权益乘数…」。
+  static func majorPointLine(_ trimmedLine: String) -> String? {
+    for marker in keycapMarkers + circledMarkers where trimmedLine.hasPrefix(marker) {
+      let rest = trimmedLine.dropFirst(marker.count).trimmingCharacters(in: .whitespaces)
+      guard !rest.isEmpty else { return nil }
+      return "\(marker) \(rest)"
+    }
+    return nil
+  }
+
+  /// 「Yichen Content Archive传送门：[github.com/…](…)」这类带冒号与链接的资源导航行。
+  static func isPortalLinkLine(_ trimmedLine: String) -> Bool {
+    guard !trimmedLine.isEmpty, trimmedLine.count <= 220,
+          !trimmedLine.hasPrefix("- "), !trimmedLine.hasPrefix("* "),
+          !trimmedLine.hasPrefix("#"), !trimmedLine.hasPrefix("![")
+    else { return false }
+    let hasLabelColon = trimmedLine.range(
+      of: #"^[^：:\n]{2,48}[：:]\s*\S+"#,
+      options: .regularExpression
+    ) != nil
+    guard hasLabelColon else { return false }
+    return trimmedLine.contains("](")
+      || trimmedLine.contains("http://")
+      || trimmedLine.contains("https://")
+      || trimmedLine.range(of: #"[A-Za-z0-9-]+\.[A-Za-z]{2,}/\S*"#, options: .regularExpression) != nil
+  }
+
+  /// 整行由两个及以上 `#话题` 标签组成（如小红书/抖音结尾的 `#声湃 #Claude #AI工具`）。
+  static func isMultiHashtagTailLine(_ trimmedLine: String) -> Bool {
+    let tokens = trimmedLine.split(whereSeparator: \.isWhitespace)
+    guard tokens.count >= 2 else { return false }
+    return tokens.allSatisfy { token in
+      token.hasPrefix("#") && token.count >= 2 && token.dropFirst().first != "#"
+    }
+  }
 
   /// 以要点符号开头、后面跟着文字的行，返回去掉符号的文字。
   static func symbolBulletItem(_ trimmedLine: String) -> String? {
@@ -365,7 +614,7 @@ enum CapturedSourceBodyPresentation {
     }
     let headingLine = lines[headingIndex].trimmingCharacters(in: .whitespaces)
     guard let headingText = atxHeadingText(headingLine),
-          canonicalText(headingText) == titleKey
+          matchesTitleIgnoringSiteSuffix(headingText, title: title)
     else { return markdown }
     lines.remove(at: headingIndex)
     while lines.first?.trimmingCharacters(in: .whitespaces).isEmpty == true {
@@ -373,6 +622,21 @@ enum CapturedSourceBodyPresentation {
     }
     let body = lines.joined(separator: "\n")
     return body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? headingText : body
+  }
+
+  private static func matchesTitleIgnoringSiteSuffix(_ heading: String, title: String) -> Bool {
+    let left = canonicalText(strippingPlatformTitleSuffix(heading))
+    let right = canonicalText(strippingPlatformTitleSuffix(title))
+    guard !left.isEmpty, !right.isEmpty else { return false }
+    return left == right
+  }
+
+  private static func strippingPlatformTitleSuffix(_ raw: String) -> String {
+    raw.replacingOccurrences(
+      of: #"\s*(?:[-_—|｜]\s*(?:YouTube|哔哩哔哩|bilibili|小红书|rednote|抖音|知乎))+\s*$"#,
+      with: "",
+      options: [.regularExpression, .caseInsensitive]
+    )
   }
 
   /// 导入时截短的标题（结尾「…」）还原成正文第一行的完整句子。

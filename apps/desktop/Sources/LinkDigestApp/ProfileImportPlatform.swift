@@ -315,10 +315,10 @@ enum ProfileImportPlatform: String, CaseIterable, Identifiable {
       return inner || '';
     };
     const xMetric = (card, ids, kind) => {
-      const want = kind === 'reply' ? /回复|repl(?:y|ies)/i : kind === 'like' ? /喜欢|likes?/i : /书签|bookmarks?/i;
+      const want = kind === 'reply' ? /回复|repl(?:y|ies)/i : kind === 'like' ? /喜欢|点赞|likes?/i : /书签|收藏|bookmarks?/i;
       const reject = /查看|浏览|views?|analy|转帖|repost|retweet|分享帖子|share post/i;
-      // Same quote scope as owner header / tweetText: quoteTweet or role=link cards.
-      const outsideQuote = n => !n.closest('[data-testid="quoteTweet"],[role="link"]');
+      // Same quote scope as owner header / tweetText: quoteTweet, embedded-tweet-frame, or role=link cards.
+      const outsideQuote = n => !n.closest('[data-testid="quoteTweet"],[data-slot="embedded-tweet-frame"],[role="link"]') && (!n.closest('article') || n.closest('article') === card);
       let node = Array.from(card.querySelectorAll(ids.map(id => '[data-testid="'+id+'"]').join(','))).find(outsideQuote);
       let lab = node ? xAria(node) : '';
       if (!parseCount(lab)) {
@@ -331,8 +331,12 @@ enum ProfileImportPlatform: String, CaseIterable, Identifiable {
       }
       const fromButton = (!lab || (reject.test(lab) && !want.test(lab))) ? null : parseCount(lab);
       if (fromButton !== null) return fromButton;
-      const group = Array.from(card.querySelectorAll('[role="group"][aria-label]')).find(outsideQuote);
-      return group ? parseNamedInLabel(group.getAttribute('aria-label') || '', want) : null;
+      const groups = Array.from(card.querySelectorAll('[role="group"][aria-label]')).filter(outsideQuote);
+      for (const group of groups) {
+        const parsed = parseNamedInLabel(group.getAttribute('aria-label') || '', want);
+        if (parsed !== null) return parsed;
+      }
+      return null;
     };
     const text = clean(document.body?.innerText);
     const path = location.pathname.split('/').filter(Boolean);
@@ -354,7 +358,9 @@ enum ProfileImportPlatform: String, CaseIterable, Identifiable {
     } else if (platform === 'x') {
       // Comma selectors match document order, so a leading keyboard-shortcut h2
       // must not beat the profile header. Never borrow tweet/quote User-Name.
-      const nameRoot = document.querySelector('main [data-testid="UserName"],[role="main"] [data-testid="UserName"]');
+      const legacyNameRoot = document.querySelector('main [data-testid="UserName"],[role="main"] [data-testid="UserName"]');
+      const newXHeading = Array.from(document.querySelectorAll('main h1,[role="main"] h1')).find(headerOwned);
+      const nameRoot = legacyNameRoot || newXHeading;
       const pageTitle = document.title || '';
       const marker = pageTitle.toLowerCase().indexOf('(@' + author + ')');
       const titleName = marker > 0 ? pageTitle.slice(0, marker).trim() : ('@' + author);
@@ -412,11 +418,23 @@ enum ProfileImportPlatform: String, CaseIterable, Identifiable {
         if (card.closest('[data-testid="placementTracking"],[data-testid="promotedIndicator"]')) continue;
         const social = card.querySelector('[data-testid="socialContext"]');
         if (social && /repost|转帖|转发/i.test(social.textContent || '')) continue;
+        const firstChildText = clean(card.firstElementChild && card.firstElementChild.textContent);
+        if (firstChildText && firstChildText.length <= 40 && /(?:已转帖|转帖了|reposted)/i.test(firstChildText)) continue;
+        const isQuotedNode = n => Boolean(
+          n.closest('[role="link"],[data-testid="quoteTweet"],[data-slot="embedded-tweet-frame"]')
+          || (n.closest('article') && n.closest('article') !== card)
+        );
         // The main header owns the post. Never search a quoted card for a matching author.
-        const header = Array.from(card.querySelectorAll('[data-testid="User-Name"]')).find(n => !n.closest('[role="link"],[data-testid="quoteTweet"]'));
-        if (!header) continue;
-        const time = header.querySelector('time');
+        const header = Array.from(card.querySelectorAll('[data-testid="User-Name"]')).find(n => !isQuotedNode(n));
+        const time = header && header.querySelector('time');
         a = time && time.closest('a[href]');
+        if (!a) {
+          a = Array.from(card.querySelectorAll('a[href*="/status/"]')).find(link => {
+            if (isQuotedNode(link)) return false;
+            const rawHref = (link.getAttribute('href') || '').split('?')[0].trim();
+            return /^\/[A-Za-z0-9_]{1,15}\/status\/\d{8,25}\/?$/.test(rawHref) && Boolean(clean(link.textContent));
+          });
+        }
         if (!a) continue;
         url = new URL(a.href, location.href);
         if (url.protocol !== 'https:' || !['x.com','www.x.com','twitter.com','www.twitter.com'].includes(url.hostname)) continue;
@@ -424,7 +442,7 @@ enum ProfileImportPlatform: String, CaseIterable, Identifiable {
         if (!m || m[1].toLowerCase() !== author) continue;
         id = m[2];
         url = new URL('https://x.com/' + author + '/status/' + id);
-        const mainText = Array.from(card.querySelectorAll('[data-testid="tweetText"]')).find(n => !n.closest('[role="link"],[data-testid="quoteTweet"]'));
+        const mainText = Array.from(card.querySelectorAll('[data-testid="tweetText"], div[lang]')).find(n => !isQuotedNode(n));
         previewText = clean(mainText && mainText.textContent) || null;
         if (!previewText) {
           const statusOf = href => {
@@ -449,7 +467,7 @@ enum ProfileImportPlatform: String, CaseIterable, Identifiable {
             return thisPost && !other;
           };
           const heading = Array.from(card.querySelectorAll('[data-testid="twitter-article-title"],[data-testid="twitterArticleTitle"],h1,h2,[role="heading"]')).find(n => {
-            if (n.closest('[data-testid="quoteTweet"],[data-testid="User-Name"],[data-testid="UserName"]')) return false;
+            if (n.closest('[data-testid="quoteTweet"],[data-slot="embedded-tweet-frame"],[data-testid="User-Name"],[data-testid="UserName"]')) return false;
             const t = clean(n.textContent);
             if (t.length < 8 || t.length > 200 || /^(文章|Article|已置顶|Pinned)$/i.test(t)) return false;
             const link = n.closest('[role="link"]');
@@ -460,7 +478,7 @@ enum ProfileImportPlatform: String, CaseIterable, Identifiable {
         }
         if (!previewText) {
           const cover = Array.from(card.querySelectorAll('[data-testid="article-cover-image"]')).find(n =>
-            !n.closest('[data-testid="quoteTweet"],[role="link"],[data-testid="User-Name"],[data-testid="UserName"]')
+            !n.closest('[data-testid="quoteTweet"],[data-slot="embedded-tweet-frame"],[role="link"],[data-testid="User-Name"],[data-testid="UserName"]')
           );
           const box = cover && cover.nextElementSibling;
           if (box) {
@@ -471,7 +489,7 @@ enum ProfileImportPlatform: String, CaseIterable, Identifiable {
             }
           }
         }
-        publishedText = clean(time && time.textContent) || null;
+        publishedText = clean((time && time.textContent) || (a && a.textContent)) || null;
         comments = xMetric(card, ['reply'], 'reply');
         likes = xMetric(card, ['like', 'unlike'], 'like');
         collects = xMetric(card, ['bookmark', 'removeBookmark'], 'bookmark');

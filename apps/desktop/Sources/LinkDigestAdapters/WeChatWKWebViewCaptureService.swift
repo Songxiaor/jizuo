@@ -108,14 +108,15 @@ final class WeChatWKWebViewCaptureSession: NSObject, WKNavigationDelegate, WKUID
     };
     const blockText = (node) => {
       if (!node) return '';
-      const blockNames = new Set(['P', 'SECTION', 'DIV', 'LI', 'H1', 'H2', 'H3', 'H4', 'BLOCKQUOTE']);
+      const blockNames = new Set(['P', 'SECTION', 'DIV', 'LI', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'BLOCKQUOTE']);
+      const headingNames = new Set(['H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
       const parts = [];
       const walker = document.createTreeWalker(node, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
       let current;
       let skipRoot = null;
       while ((current = walker.nextNode())) {
-        // A subsumed subtree (code block / line-number rail) must not leak
-        // its text nodes into the prose stream.
+        // A subsumed subtree (code block / line-number rail / heading / link) must not leak
+        // its text nodes into the prose stream twice.
         if (skipRoot) {
           if (skipRoot.contains(current)) continue;
           skipRoot = null;
@@ -131,6 +132,31 @@ final class WeChatWKWebViewCaptureSession: NSObject, WKNavigationDelegate, WKUID
           if (isDecorativeImage(current, node)) continue;
           const url = imageURL(current);
           if (url) parts.push('\n\n![](' + url + ')\n\n');
+        } else if (headingNames.has(current.tagName)) {
+          const text = String(current.textContent || '').replace(/\s+/g, ' ').trim();
+          if (text) {
+            const level = current.tagName === 'H1' || current.tagName === 'H2' ? '##' : '###';
+            parts.push('\n\n' + level + ' ' + text + '\n\n');
+            skipRoot = current;
+          }
+        } else if (current.tagName === 'A' && !current.querySelector('img')) {
+          const label = String(current.textContent || '').replace(/[\[\]\s]+/g, ' ').trim();
+          const href = String(current.getAttribute('href') || '').trim();
+          if (label && /^https?:\/\//i.test(href)) {
+            parts.push('[' + label + '](' + href + ')');
+            skipRoot = current;
+          }
+        } else if (current.tagName === 'BLOCKQUOTE') {
+          const quoted = String(current.textContent || '')
+            .split(/\n+/)
+            .map((line) => line.replace(/\s+/g, ' ').trim())
+            .filter(Boolean)
+            .map((line) => '> ' + line)
+            .join('\n');
+          if (quoted) {
+            parts.push('\n\n' + quoted + '\n\n');
+            skipRoot = current;
+          }
         } else if (blockNames.has(current.tagName)) {
           parts.push('\n\n');
         }

@@ -224,5 +224,97 @@ final class SourceCaptionPresentationTests: XCTestCase {
     XCTAssertTrue(result.contains("正文里的[返回](/x)链接留着。"))
     XCTAssertTrue(result.contains("![cover]"))
   }
+
+  func testCleansDegradedXDOMHeaderAndFooterNoise() {
+    let degraded = """
+    逸尘
+
+    @gengdaJ
+
+    我真是快把家底都掏出来开源了...再来个超级内容归档系统Yichen Content Archive（有配套Skill）！！！
+
+    11:58 · 2026年12月27日·
+    1.8万
+
+    浏览
+
+    查看引用
+
+    回复 @gengdaJ
+    """
+    let cleaned = CapturedSourceBodyPresentation.cleaningDegradedXDOMBody(degraded, platform: "x")
+    XCTAssertEqual(
+      cleaned,
+      "我真是快把家底都掏出来开源了...再来个超级内容归档系统Yichen Content Archive（有配套Skill）！！！"
+    )
+    let naming = CapturedContentNaming.name(
+      title: "我真是快把家底都掏出来开源了...再来个超级内容归档系统Yichen…",
+      body: degraded,
+      host: "x.com",
+      author: nil,
+      published: nil
+    )
+    XCTAssertEqual(naming.origin, .caption)
+    XCTAssertFalse(naming.text.contains("Yichen C…"))
+  }
+
+  func testHierarchicalXPointsAndPortalLinksFormatCleanly() {
+    let source = """
+    把三方面的能力彻底补齐：
+    1️⃣X书签、抖音收藏、小红书收藏，一次性全部免费导出到本地。
+    3️⃣和yichen-research-skill以及SocialBatchAPI MCP组成完全体！
+    1、yichen-research-skill主要负责调研。
+    2、yichen-content-archive主要负责把单条链接进行解析。
+
+    Yichen Content Archive传送门：[github.com/mcncarl/yichen-content-archive](https://github.com/mcncarl/yichen-content-archive)
+    SocialBatchAPI MCP传送门：[socialbatchapi.com/zh/mcp](https://socialbatchapi.com/zh/mcp)
+    """
+    let formatted = CapturedSourceBodyPresentation.preservingCaptionParagraphs(source, platform: "x")
+    XCTAssertTrue(formatted.contains("把三方面的能力彻底补齐：\n\n1️⃣ X书签"), formatted)
+    XCTAssertTrue(formatted.contains("1. yichen-research-skill主要负责调研。\n2. yichen-content-archive"), formatted)
+    XCTAssertTrue(formatted.contains("- Yichen Content Archive传送门："), formatted)
+    XCTAssertTrue(formatted.contains("- SocialBatchAPI MCP传送门："), formatted)
+  }
+
+  func testInlineCircledAndDiamondMarkersSplitIntoReadableLines() {
+    let douyin = "重点分析四个指标① 权益乘数，看杠杆② 有息资产负债率，看负债结构③ 利息保障倍数，看付息能力"
+    let formattedDouyin = CapturedSourceBodyPresentation.preservingCaptionParagraphs(douyin, platform: "douyin")
+    XCTAssertTrue(formattedDouyin.contains("重点分析四个指标\n\n① 权益乘数，看杠杆\n\n② 有息资产负债率"), formattedDouyin)
+
+    let bilibili = "非遗手搓动画\n◆模型提供：miHoYo ◆模型改造：观海"
+    let formattedBili = CapturedSourceBodyPresentation.preservingCaptionParagraphs(bilibili, platform: "bilibili")
+    XCTAssertTrue(formattedBili.contains("- 模型提供：miHoYo\n- 模型改造：观海"), formattedBili)
+  }
+
+  func testHoistsMultiImageGalleryAboveCaptionOnlyForSocialImageNotes() {
+    let xhs = "这是一篇小红书图文配文\n#AI工具 #效率\n\n![](https://sns.xhscdn.com/1.jpg)\n\n![](https://sns.xhscdn.com/2.jpg)"
+    let hoisted = CapturedSourceBodyPresentation.hoistingSocialNoteGallery(xhs, platform: "xiaohongshu", hasVideo: false)
+    XCTAssertTrue(hoisted.hasPrefix("![](https://sns.xhscdn.com/1.jpg)\n\n![](https://sns.xhscdn.com/2.jpg)\n\n这是一篇小红书图文配文"), hoisted)
+    // X 推文与视频笔记保持图片在原位。
+    XCTAssertEqual(CapturedSourceBodyPresentation.hoistingSocialNoteGallery(xhs, platform: "x", hasVideo: false), xhs)
+    XCTAssertEqual(CapturedSourceBodyPresentation.hoistingSocialNoteGallery(xhs, platform: "xiaohongshu", hasVideo: true), xhs)
+  }
+
+  func testDouyinRepeatedTitlePhraseIsCollapsed() {
+    let name = CapturedContentNaming.name(
+      title: "一人公司项目：Claude 注册到订阅全流程落地方案 Claude 注册到订阅全流程落地方案",
+      body: "一人公司项目：Claude 注册到订阅全流程落地方案",
+      host: "www.douyin.com",
+      author: "吉豆茄",
+      published: nil
+    )
+    XCTAssertEqual(name.text, "一人公司项目：Claude 注册到订阅全流程落地方案")
+  }
+
+  func testSanitizedDecodesHTMLEntitiesOutsideCodeAndDeduplicatesCommentHandle() {
+    let prose = "Architect &amp; 500+ more &lt;v2&gt; `code &amp; stay`\n\n```\nblock &amp; stay\n```"
+    let sanitized = MarkdownPresentation.sanitized(prose)
+    XCTAssertTrue(sanitized.contains("Architect & 500+ more <v2> `code &amp; stay`"), sanitized)
+    XCTAssertTrue(sanitized.contains("block &amp; stay"), sanitized)
+
+    let dup = CommentThreadSectionView.splitAuthor("@0xDominiqqq @0xDominiqqq")
+    XCTAssertEqual(dup.name, "@0xDominiqqq")
+    XCTAssertNil(dup.handle)
+  }
 }
 

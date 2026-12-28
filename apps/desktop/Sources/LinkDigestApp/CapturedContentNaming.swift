@@ -24,12 +24,17 @@ enum CapturedContentNaming {
     // 评论区不是标题。小红书没标题时，详情以前把第一条评论当成配文，标题就被藏掉了。
     let sourceBody = HistoryListFinding.withoutCommentSection(body) ?? body ?? ""
     let parsed = MarkdownNoteFrontmatter.parse(sourceBody)
-    let cleaned = cleanedSourceText(parsed.body, preservesSoleHeading: true)
     let platform = platformKind(host)
+    let normalizedBody = platform == .x
+      ? CapturedSourceBodyPresentation.cleaningDegradedXDOMBody(parsed.body, platform: "x")
+      : parsed.body
+    let cleaned = cleanedSourceText(normalizedBody, preservesSoleHeading: true)
 
     if platform == .douyin {
-      if let text = acceptedCaption(derivedCaption(from: captionBasisTitle(title, host: host)))
-        ?? acceptedCaption(derivedCaption(from: firstSubstantialParagraph(in: cleaned)))
+      let dedupedBasis = captionBasisTitle(title, host: host).map(collapsingRepeatedTitleTail)
+      let dedupedFirst = firstSubstantialParagraph(in: cleaned).map(collapsingRepeatedTitleTail)
+      if let text = acceptedCaption(derivedCaption(from: dedupedBasis))
+        ?? acceptedCaption(derivedCaption(from: dedupedFirst))
       {
         return Name(text: text, origin: .caption)
       }
@@ -237,6 +242,19 @@ private extension CapturedContentNaming {
 
   static func isASCIIDigit(_ character: Character) -> Bool {
     character.isASCII && character.isNumber
+  }
+
+  /// 去掉抖音标题里常见的首尾重复短语（如「一人公司项目：Claude 落地方案 Claude 落地方案」）。
+  static func collapsingRepeatedTitleTail(_ raw: String) -> String {
+    let normalized = normalizedWhitespace(raw)
+    guard normalized.count >= 12,
+          let regex = try? NSRegularExpression(pattern: #"^(.*?)(.{6,40}?)\s+\2$"#),
+          let match = regex.firstMatch(in: normalized, range: NSRange(normalized.startIndex..., in: normalized)),
+          let prefixRange = Range(match.range(at: 1), in: normalized),
+          let phraseRange = Range(match.range(at: 2), in: normalized)
+    else { return raw }
+    return (String(normalized[prefixRange]) + String(normalized[phraseRange]))
+      .trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
   /// 尾部的裸链接删掉：推文末尾常挂一条 `https://t.co/…` 短链，原样进标题就成了

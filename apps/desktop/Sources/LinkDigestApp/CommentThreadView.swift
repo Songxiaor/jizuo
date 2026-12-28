@@ -292,8 +292,11 @@ struct CommentThreadSectionView: View {
     let name = display[..<range.lowerBound].trimmingCharacters(in: .whitespaces)
     let handle = String(display[display.index(after: range.lowerBound)...])
     guard !name.isEmpty, !handle.contains(" ") else { return (display, nil) }
-    // 显示名就是账号名时只留一个。
-    if name.caseInsensitiveCompare(String(handle.dropFirst())) == .orderedSame { return (handle, nil) }
+    // 显示名就是账号名时只留一个（兼容「dotey @dotey」与历史残缺「@0xDominiqqq @0xDominiqqq」）。
+    if name.caseInsensitiveCompare(String(handle.dropFirst())) == .orderedSame
+      || name.caseInsensitiveCompare(handle) == .orderedSame {
+      return (handle, nil)
+    }
     return (name, handle)
   }
 

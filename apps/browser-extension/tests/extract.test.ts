@@ -1765,6 +1765,187 @@ describe("page extraction", () => {
     expect(enriched.text.split("99% 的人没看出来的数字人口播实战攻略").length - 1).toBe(1);
   });
 
+  it("captures 2026-12 X Tailwind/Base-UI posts with expanded links, photos, LDQUOTE card, and zero footer chrome", () => {
+    const mainPhoto = "https://pbs.twimg.com/media/HahBODlbAAAdy7B?format=jpg&name=large";
+    const quotedPhoto = "https://pbs.twimg.com/media/HZyx3CJasAAlJLu?format=jpg&name=large";
+    const avatar = "https://pbs.twimg.com/profile_images/1976552498564579328/SFfHx_IG_normal.jpg";
+
+    const quotedFrame = el(
+      "div",
+      [
+        el("a", [], { href: "/gengdaJ/status/2133803220481061167", "aria-hidden": "true" }),
+        el("article", [
+          el("div", [
+            el(
+              "div",
+              [
+                el("div", [el("img", [], { src: avatar, alt: "@gengdaJ" })], { class: "x-avatar" }),
+                el("div", [
+                  el("span", [el("div", [text("逸尘")], { dir: "auto" })]),
+                  el("span", [el("span", [text("@gengdaJ")], { dir: "ltr" })]),
+                ]),
+              ],
+              { "data-anchor-to-hovered-child": "" },
+            ),
+            el("span", [text("12月18日")], { "data-base-ui-tooltip-trigger": "" }),
+          ]),
+          el("div", [text("超级重磅开源！我的压箱底大招——Yichen Research Skill")], {
+            dir: "auto",
+            lang: "zh",
+          }),
+          el("a", [el("img", [], { src: quotedPhoto, alt: "图像" })], {
+            href: "/gengdaJ/status/2133803220481061167/photo/1",
+            "data-engagement-action": "media",
+          }),
+        ]),
+      ],
+      {
+        "data-slot": "embedded-tweet-frame",
+        "data-href": "/gengdaJ/status/2133803220481061167",
+      },
+    );
+
+    const newXArticle = el(
+      "article",
+      [
+        el("div", [], { "data-post-avatar": "true" }),
+        el(
+          "div",
+          [
+            el("a", [el("img", [], { src: avatar, alt: "@gengdaJ" })], { href: "/gengdaJ" }),
+            el("a", [el("div", [text("逸尘")], { dir: "auto" })], { href: "/gengdaJ" }),
+            el("a", [el("span", [text("@gengdaJ")], { dir: "ltr" })], { href: "/gengdaJ" }),
+          ],
+          { "data-anchor-to-hovered-child": "" },
+        ),
+        el(
+          "div",
+          [
+            el("span", [
+              text("我真是快把家底都掏出来开源了...再来个超级内容归档系统Yichen Content Archive（有配套Skill）！！！\n\n传送门："),
+            ]),
+            el("span", [
+              el("a", [text("github.com/mcncarl/yichen…")], {
+                href: "https://t.co/zVb4Ol0Gy2",
+                title: "https://github.com/mcncarl/yichen-content-archive",
+              }),
+            ]),
+          ],
+          { dir: "auto", lang: "zh" },
+        ),
+        el("a", [el("img", [], { src: mainPhoto, alt: "图像" })], {
+          href: "/gengdaJ/status/2137035275918594250/photo/1",
+          "data-engagement-action": "media",
+        }),
+        quotedFrame,
+        el("div", [
+          el("a", [text("11:58 · 2026年12月27日")], { href: "/gengdaJ/status/2137035275918594250" }),
+          el("a", [text("1.9万浏览")], { href: "/gengdaJ/status/2137035275918594250/analytics" }),
+          el("a", [text("查看引用")], { href: "/gengdaJ/status/2137035275918594250/quotes" }),
+        ]),
+        el(
+          "div",
+          [
+            el("button", [text("31")], { "aria-label": "31 条回复。回复" }),
+            el("button", [text("32")], { "aria-label": "32 次转帖。转帖" }),
+            el("button", [text("206")], { "aria-label": "206 次点赞。点赞" }),
+            el("button", [text("448")], { "aria-label": "448 次加入书签。已加入书签" }),
+          ],
+          { role: "group" },
+        ),
+      ],
+      { class: "flex flex-col gap-1" },
+    );
+
+    const result = extractCurrentPage(
+      makeDocument({
+        title:
+          "X 上的 逸尘：“我真是快把家底都掏出来开源了...再来个超级内容归档系统Yichen Content Archive（有配套Skill）！！！” / X",
+        href: "https://x.com/gengdaJ/status/2137035275918594250",
+        root: newXArticle,
+      }),
+    );
+
+    expect(result.title).not.toContain("Yichen C…");
+    expect(result.text).toContain('author: "逸尘 (@gengdaJ)"');
+    expect(result.text).toContain('published: "2026-12-27 11:58"');
+    expect(result.text).toContain('likes: "206"');
+    expect(result.text).toContain('comments: "31"');
+    expect(result.text).toContain('shares: "32"');
+    expect(result.text).toContain('collects: "448"');
+    expect(result.text).toContain('views: "1.9万"');
+    expect(result.text).toContain(
+      "[github.com/mcncarl/yichen-content-archive](https://github.com/mcncarl/yichen-content-archive)",
+    );
+    expect(result.text).toContain(`![](${mainPhoto})`);
+    expect(result.text).toContain(
+      '<!--LDQUOTE author="逸尘 (@gengdaJ) · 12月18日" url="https://x.com/gengdaJ/status/2133803220481061167"-->',
+    );
+    expect(result.text).toContain(`![](${quotedPhoto})`);
+    expect(result.text).toContain("<!--/LDQUOTE-->");
+
+    const bodyOnly = result.text.replace(/^---[\s\S]*?---\n*/, "");
+    expect(bodyOnly.startsWith("逸尘")).toBe(false);
+    expect(bodyOnly).not.toContain("查看引用");
+    expect(bodyOnly).not.toContain("1.9万浏览");
+    expect(bodyOnly).not.toContain(avatar);
+  });
+
+  it("captures 2026-12 X long-form Articles with semantic headings, lists, links, images, and skips inline <style>", () => {
+    const cover = "https://pbs.twimg.com/media/HXaE6OtbAAAcese?format=jpg&name=medium";
+    const inlineImg = "https://pbs.twimg.com/media/HXaB2SSbsAAm8KK.jpg";
+    const articleContainer = el("div", [
+      el("img", [], { src: cover, alt: "文章封面图片" }),
+      el("h1", [text("原生美国卡bin | Infini lite卡申请全攻略")]),
+      el("div", [text("2 分钟阅读")]),
+      el("style", [text("/*! tailwindcss v4.3 */ .foo { color: red; }")]),
+      el("p", [text("今天开通了虚拟卡，下面一步一步带你走一遍。")]),
+      el("h3", [text("开卡准备")]),
+      el("ol", [
+        el("li", [text("一个邮箱：用来注册")]),
+        el("li", [
+          text("官网入口："),
+          el("a", [text("join.infini.money/personal/873VuNT")], {
+            href: "https://join.infini.money/personal/873VuNT",
+          }),
+        ]),
+      ]),
+      el("img", [], { src: inlineImg, alt: "" }),
+    ]);
+    const xArticle = el("article", [
+      el(
+        "div",
+        [
+          el("a", [el("div", [text("雪踏乌云")], { dir: "auto" })], { href: "/Pluvio9yte" }),
+          el("a", [el("span", [text("@Pluvio9yte")], { dir: "ltr" })], { href: "/Pluvio9yte" }),
+        ],
+        { "data-anchor-to-hovered-child": "" },
+      ),
+      articleContainer,
+      el("section", [text("雪踏乌云 在职程序员 个人简介卡片")]),
+      el("a", [text("20:28 · 2026年11月18日")], { href: "/Pluvio9yte/status/2123030650559299611" }),
+    ]);
+
+    const result = extractCurrentPage(
+      makeDocument({
+        title: "X 上的 雪踏乌云：“原生美国卡bin | Infini lite卡申请全攻略” / X",
+        href: "https://x.com/Pluvio9yte/status/2123030650559299611",
+        root: xArticle,
+      }),
+    );
+
+    expect(result.title).toBe("原生美国卡bin | Infini lite卡申请全攻略");
+    expect(result.text).toContain('author: "雪踏乌云 (@Pluvio9yte)"');
+    expect(result.text).toContain('published: "2026-11-18 20:28"');
+    expect(result.text).toContain(`![](${cover})`);
+    expect(result.text).toContain("### 开卡准备");
+    expect(result.text).toContain("[join.infini.money/personal/873VuNT](https://join.infini.money/personal/873VuNT)");
+    expect(result.text).toContain(`![](${inlineImg})`);
+    expect(result.text).not.toContain("tailwindcss");
+    expect(result.text).not.toContain("2 分钟阅读");
+    expect(result.text).not.toContain("个人简介卡片");
+  });
+
   it("maps contract errors", () => {
     const base = {
       version: 1 as const,

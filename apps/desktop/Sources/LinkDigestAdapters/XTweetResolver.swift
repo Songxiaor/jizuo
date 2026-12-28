@@ -1001,6 +1001,34 @@ public struct XTweetResolver: Sendable {
     )
   }
 
+  /// X 的 GraphQL / syndication `full_text` 与 `note_tweet.text` 会把 `&` `<` `>` 编码成 HTML 实体
+  /// （如 `Architect &amp; 500+ more`）。单趟解码，避免把原本字面的 `&amp;lt;` 二次解码。
+  static func decodingTweetHTMLEntities(_ text: String) -> String {
+    guard text.contains("&") else { return text }
+    let entities: [(String, String)] = [
+      ("&amp;", "&"),
+      ("&lt;", "<"),
+      ("&gt;", ">"),
+      ("&quot;", "\""),
+      ("&#39;", "'"),
+      ("&#x27;", "'"),
+    ]
+    var output = ""
+    output.reserveCapacity(text.count)
+    var index = text.startIndex
+    while index < text.endIndex {
+      if text[index] == "&",
+         let match = entities.first(where: { text[index...].hasPrefix($0.0) }) {
+        output.append(match.1)
+        index = text.index(index, offsetBy: match.0.count)
+      } else {
+        output.append(text[index])
+        index = text.index(after: index)
+      }
+    }
+    return output
+  }
+
   static func tweet(
     from payload: Payload,
     id: String,
@@ -1008,16 +1036,17 @@ public struct XTweetResolver: Sendable {
     articleContent: XArticleContent? = nil,
     metrics: XTweetMetrics? = nil
   ) -> ResolvedTweet? {
-    let syndicationText = expandShortURLs(
+    let syndicationText = decodingTweetHTMLEntities(expandShortURLs(
       (payload.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
       urls: (payload.entities?.urls ?? []).compactMap { entity in
         guard let url = entity.url, let expanded = entity.expanded_url else { return nil }
         return (url, expanded)
       }
-    )
+    ))
     // 长推文全文优先（syndication 的 text 只是截断预览）；取不到就用截断版。
-    let text = (overrideText?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
-      ?? syndicationText
+    let text = (overrideText?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
+      $0.isEmpty ? nil : decodingTweetHTMLEntities($0)
+    } ?? syndicationText
     let video = bestVideo(in: payload, author: payload.user?.name)
     // 正文、视频、文章三者皆空，说明这条推文没有任何可留存的内容。
     guard !text.isEmpty || video != nil || articleContent != nil else { return nil }
@@ -1028,7 +1057,9 @@ public struct XTweetResolver: Sendable {
     // 引用推文：取正文、作者、图片与原推链接。引用的视频不取（避免把被引内容
     // 的媒体误当成本帖的媒体去下载），只保留可内联展示的图。
     let quoted = payload.quoted_tweet
-    let quotedText = quoted?.text?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let quotedText = quoted?.text.map {
+      decodingTweetHTMLEntities($0.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
     let quotedHandle = quoted?.user?.screen_name
     let quotedAuthor = quoted?.user.map { author -> String in
       switch (author.name, author.screen_name) {

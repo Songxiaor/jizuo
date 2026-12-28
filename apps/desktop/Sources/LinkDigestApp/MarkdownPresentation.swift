@@ -530,10 +530,55 @@ enum MarkdownPresentation {
     var value = droppingWikiEditLinks(source)
     value = fencingTextDiagrams(value)
     value = replacingHTMLLikeTokensPreservingCode(in: value)
+    value = decodingCommonHTMLEntitiesPreservingCode(in: value)
     value = replacing(#"(?:（此处内容无法显示）\s*){2,}"#, in: value, with: omittedHTML + "\n")
     value = collapsingCJKAdjacentSpaces(value)
     value = strippingLightboxFileInfo(value)
     return value
+  }
+
+  /// 展示层单趟解码正文中常见的 HTML 实体（如历史 X GraphQL 快照里残留的 `Architect &amp; 500+ more`），
+  /// 跳过围栏代码块与行内反引号代码，避免改动代码示例。
+  static func decodingCommonHTMLEntitiesPreservingCode(in text: String) -> String {
+    guard text.contains("&") else { return text }
+    let entities: [(String, String)] = [
+      ("&amp;", "&"),
+      ("&lt;", "<"),
+      ("&gt;", ">"),
+      ("&quot;", "\""),
+      ("&#39;", "'"),
+      ("&#x27;", "'"),
+    ]
+    func decodeSegment(_ part: String) -> String {
+      guard part.contains("&") else { return part }
+      var output = ""
+      output.reserveCapacity(part.count)
+      var index = part.startIndex
+      while index < part.endIndex {
+        if part[index] == "&",
+           let match = entities.first(where: { part[index...].hasPrefix($0.0) }) {
+          output.append(match.1)
+          index = part.index(index, offsetBy: match.0.count)
+        } else {
+          output.append(part[index])
+          index = part.index(after: index)
+        }
+      }
+      return output
+    }
+    var inFence = false
+    let lines = text.components(separatedBy: "\n").map { line -> String in
+      let trimmed = line.trimmingCharacters(in: .whitespaces)
+      if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
+        inFence.toggle()
+        return line
+      }
+      guard !inFence, line.contains("&") else { return line }
+      return line.components(separatedBy: "`").enumerated().map { idx, piece in
+        idx.isMultiple(of: 2) ? decodeSegment(piece) : piece
+      }.joined(separator: "`")
+    }
+    return lines.joined(separator: "\n")
   }
 
   /// 维基百科每节标题后的「[ [edit](…action=edit…) ]」：抓取时连着编辑按钮一起存了下来，
@@ -2609,12 +2654,11 @@ struct MarkdownContentView: View {
   private var showsOutlineEntry: Bool {
     guard !showsPlainText, !hidesOutlineEntry else { return false }
     if MarkdownOutline.shouldPresent(outlineEntries) { return true }
-    // 只有模块、没有章节时，正文得长到需要跳转才值得占一行；一段 60 字的配文上
-    // 摆个「目录 · 3 个模块」是噪音。
-    // 只量正文，不算评论：一条两百字的推文带十几条评论，整份就过了 600，
-    // 「目录 · 3 个模块」又冒出来（2026-10-03 走查）。
+    // 只有模块、没有章节标题时，普通社媒帖子/短文（一两屏就能滚到底）摆一行
+    // 「目录 · 3 个模块」只是压在印章旁边的噪音；仅当无章节正文确实很长（如未分节的
+    // 长转写稿 ≥ 2400 字）时才露模块跳转入口。
     let bodyLength = source.components(separatedBy: "\n## 评论").first?.count ?? source.count
-    return !navigationModules.isEmpty && bodyLength >= 600
+    return !navigationModules.isEmpty && bodyLength >= 2_400
   }
 
   /// 有模块时不能只写「章节」——那会让人以为点开只有正文标题，白白错过跳转入口。

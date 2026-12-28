@@ -111,11 +111,64 @@ export function syncResultTip(result: unknown, contextAlive: boolean): SyncTip {
   return { state: "error", text: `失败：${parsed.code}` };
 }
 
+function findOwningTweetArticle(node: Element): Element | null {
+  let article = node.closest("article");
+  while (article && article.parentElement?.closest("article")) {
+    article = article.parentElement.closest("article");
+  }
+  return article;
+}
+
+function findBookmarkButtonInActionBar(actionBar: Element): Element | null {
+  const legacy = actionBar.querySelector("[data-testid='bookmark'],[data-testid='removeBookmark']");
+  if (legacy) return legacy;
+  for (const button of Array.from(actionBar.querySelectorAll("button"))) {
+    const aria = (button.getAttribute("aria-label") ?? "").trim();
+    if (/bookmark|书签|收藏/iu.test(aria)) return button;
+    const iconHref = button.querySelector("use")?.getAttribute("href") ?? "";
+    const dataIcon = button.querySelector("svg")?.getAttribute("data-icon") ?? "";
+    if (/bookmark/iu.test(iconHref) || /bookmark/iu.test(dataIcon)) return button;
+  }
+  return null;
+}
+
+/**
+ * 在帖子内找真正的互动操作栏及其收藏键。
+ * 新版 X 的视频播放器容器同样挂着 `role="group"`，不能盲取第一个 `[role="group"]`，
+ * 必须挑出真正包含收藏按钮的那个非引用操作栏。
+ */
+export function findActionBarAndBookmark(
+  article: Element,
+): { actionBar: Element; bookmark: Element } | null {
+  const groups = Array.from(article.querySelectorAll("[role='group']"))
+    .filter((group) => !group.closest("[data-slot='embedded-tweet-frame'],[data-testid='quoteTweet']"));
+  for (const group of groups) {
+    const bookmark = findBookmarkButtonInActionBar(group);
+    if (bookmark) return { actionBar: group, bookmark };
+  }
+  return null;
+}
+
+function findBookmarkInsertionAnchor(actionBar: Element, bookmark: Element): Element {
+  const topCell = bookmark.closest("[role='group'] > div");
+  if (!topCell || topCell.parentElement !== actionBar) return bookmark;
+  // 新版 X 把右侧的 Grok / 书签 / 分享合装在一个 `div.flex.shrink-0.items-center` 里：
+  // 直接插在书签所在直接子项之前，保证 `S` 紧贴书签图标左侧，且不打乱布局。
+  if (topCell.querySelectorAll("button").length > 1) {
+    let cur: Element | null = bookmark;
+    while (cur && cur.parentElement && cur.parentElement !== topCell) {
+      cur = cur.parentElement;
+    }
+    if (cur && cur.parentElement === topCell) return cur;
+  }
+  return topCell;
+}
+
 async function onClick(button: HTMLButtonElement): Promise<void> {
   if (button.getAttribute("data-state") === "busy") return;
   // 实时读 id：X 时间线是虚拟滚动，会把 DOM 节点回收给不同的推文。点击时从按钮
-  // 往上找当前所在的 article，读它此刻的 id，避免同步到一条早已被换掉的旧推文。
-  const article = button.closest("article[data-testid='tweet']");
+  // 往上找当前所在的顶层 article，读它此刻的 id，避免同步到一条早已被换掉的旧推文。
+  const article = findOwningTweetArticle(button);
   const tweetID = article ? tweetIDFromArticle(article) : null;
   if (!tweetID) {
     setTip(button, "error", "读不到帖子ID");
@@ -150,17 +203,14 @@ async function onClick(button: HTMLButtonElement): Promise<void> {
 }
 
 function injectInto(article: Element): void {
-  const actionBar = article.querySelector("[role='group']");
-  if (!actionBar) return;
+  if (article.parentElement?.closest("article")) return;
+  const target = findActionBarAndBookmark(article);
+  if (!target) return;
+  const { actionBar, bookmark } = target;
   // 判据用「操作栏里有没有我的按钮」而非标记 article：X 回收节点复用给别的推文
   // 时会重渲染操作栏、把注入的按钮删掉；靠标记会漏掉重注入。按钮点击时才实时读
   // 当前推文 id，所以这里不需要在注入时锁定 id。
   if (actionBar.querySelector(`.${BUTTON_CLASS}`)) return;
-  const bookmark = actionBar.querySelector(
-    "[data-testid='bookmark'],[data-testid='removeBookmark']",
-  );
-  // 没有收藏键的行（例如某些推广位）不注入，避免把按钮塞到错误的地方。
-  if (!bookmark) return;
   // 注入时只要求这条能读出 id；点击时会再实时读一次。
   if (!tweetIDFromArticle(article)) return;
 
@@ -182,12 +232,12 @@ function injectInto(article: Element): void {
   }, true);
   host.appendChild(button);
   // 收藏键左边：插到 bookmark 所在的操作单元之前。
-  const bookmarkCell = bookmark.closest("[role='group'] > div") ?? bookmark;
-  bookmarkCell.parentElement?.insertBefore(host, bookmarkCell);
+  const anchor = findBookmarkInsertionAnchor(actionBar, bookmark);
+  anchor.parentElement?.insertBefore(host, anchor);
 }
 
 function scanAll(): void {
-  for (const article of document.querySelectorAll("article[data-testid='tweet']")) {
+  for (const article of document.querySelectorAll("article")) {
     injectInto(article);
   }
 }

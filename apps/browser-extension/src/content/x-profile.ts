@@ -301,10 +301,23 @@ export async function collectXProfileItemsInPage(
       const social = article.querySelector('[data-testid="socialContext"]');
       if (social && /repost|转帖|转发/iu.test(social.textContent || "")) continue;
       // The main header owns the post. Never search a quoted card for a matching author.
+      const isQuoted = (node: Element) => Boolean(
+        node.closest('[role="link"],[data-testid="quoteTweet"],[data-slot="embedded-tweet-frame"]')
+        || (node.closest("article") && node.closest("article") !== article),
+      );
       const header = Array.from(article.querySelectorAll('[data-testid="User-Name"]'))
-        .find((node) => !node.closest('[role="link"],[data-testid="quoteTweet"]'));
+        .find((node) => !isQuoted(node));
       const time = header?.querySelector("time");
-      const anchor = time?.closest("a[href]");
+      let anchor: Element | null = time?.closest("a[href]") ?? null;
+      if (!anchor) {
+        anchor = Array.from(article.querySelectorAll("a[href*='/status/']"))
+          .find((candidate) => {
+            if (isQuoted(candidate)) return false;
+            const candidateHref = (candidate.getAttribute("href") ?? "").split("?")[0]?.trim() ?? "";
+            return /^\/[A-Za-z0-9_]{1,15}\/status\/\d{8,25}\/?$/u.test(candidateHref)
+              && Boolean((candidate.textContent ?? "").trim());
+          }) ?? null;
+      }
       const href = anchor?.getAttribute("href");
       if (!href) continue;
       const parsed = new URL(href, location.href);
@@ -315,10 +328,10 @@ export async function collectXProfileItemsInPage(
       if (!id || seen.has(id)) continue;
       if (article.querySelector('[data-testid="placementTracking"],[data-testid="promotedIndicator"]')) continue;
       seen.add(id);
-      const mainText = Array.from(article.querySelectorAll('[data-testid="tweetText"]'))
-        .find((node) => !node.closest('[role="link"],[data-testid="quoteTweet"]'));
+      const mainText = Array.from(article.querySelectorAll('[data-testid="tweetText"], div[lang]'))
+        .find((node) => !isQuoted(node));
       const preview = (mainText?.textContent || "").replace(/\s+/gu, " ").trim().slice(0, 200);
-      const published = (time?.textContent || "").replace(/\s+/gu, " ").trim().slice(0, 40);
+      const published = ((time?.textContent ?? anchor?.textContent) || "").replace(/\s+/gu, " ").trim().slice(0, 40);
       items.push({
         id,
         url: `https://x.com/${handle}/status/${id}`,

@@ -39,18 +39,44 @@ export function tweetIDFromHref(href: string | null | undefined): string | null 
 }
 
 /**
- * 从一条时间线帖子的容器里读出它的推文 id。只认时间戳链接（其内含 <time>），
- * 从而避开引用推文、卡片预览里指向别条推文的链接。返回 null 表示这条不是可
- * 同步的独立推文（例如纯广告位）。
+ * 从一条时间线帖子的容器里读出它的推文 id。兼容旧版（内含 `<time>` 的时间戳链接）
+ * 与 2026-12 新版 Tailwind/Base-UI 前端（排除引用推文容器与 `/photo/` `/analytics` `/quotes` 链接，
+ * 精确匹配 `/<handle>/status/<id>` 时间戳链接）。返回 null 表示这条不是可同步的独立推文。
  *
  * 这是给常驻 content script 用的普通函数——它由 WXT 正常打包，可以自由复用，
  * 不同于 executeScript 注入的自包含函数。
  */
 export function tweetIDFromArticle(article: Element): string | null {
-  const anchors = Array.from(article.querySelectorAll("a[href*='/status/']"));
+  const isInsideQuoted = (node: Element): boolean => {
+    let current: Node | null = node.parentNode;
+    while (current && current !== article) {
+      if (current.nodeType === 1) {
+        const el = current as Element;
+        const tag = (el.tagName ?? "").toLowerCase();
+        if (
+          tag === "article"
+          || el.getAttribute("data-slot") === "embedded-tweet-frame"
+          || el.getAttribute("data-testid") === "quoteTweet"
+        ) {
+          return true;
+        }
+      }
+      current = current.parentNode;
+    }
+    return false;
+  };
+  const anchors = Array.from(article.querySelectorAll("a[href*='/status/']"))
+    .filter((anchor) => !isInsideQuoted(anchor));
   for (const anchor of anchors) {
     if (!anchor.querySelector("time")) continue;
     const id = tweetIDFromHref(anchor.getAttribute("href"));
+    if (id) return id;
+  }
+  for (const anchor of anchors) {
+    const href = (anchor.getAttribute("href") ?? "").split("?")[0]?.trim() ?? "";
+    if (!/^\/[A-Za-z0-9_]{1,15}\/status\/\d{8,25}\/?$/u.test(href)) continue;
+    if (!(anchor.textContent ?? "").trim()) continue;
+    const id = tweetIDFromHref(href);
     if (id) return id;
   }
   return null;
@@ -169,11 +195,31 @@ export async function collectXBookmarkIDsInPage(
 
   const isWeakText = (text: string): boolean => !text.trim();
 
+  const isInsideQuoted = (article: Element, node: Element): boolean => {
+    let current: Node | null = node.parentNode;
+    while (current && current !== article) {
+      if (current.nodeType === 1) {
+        const el = current as Element;
+        if (
+          el.tagName.toLowerCase() === "article"
+          || el.getAttribute("data-slot") === "embedded-tweet-frame"
+          || el.getAttribute("data-testid") === "quoteTweet"
+        ) {
+          return true;
+        }
+      }
+      current = current.parentNode;
+    }
+    return false;
+  };
+
   const previewFromArticle = (
     article: Element,
   ): { author: string; text: string; hasMedia: boolean } => {
-    // 作者：只取 User-Name 里的链接文案，避开「· 16小时」这类相对时间。
-    const nameRoot = article.querySelector("[data-testid='User-Name']");
+    // 作者：兼容旧版 User-Name 与新版 `[data-anchor-to-hovered-child]`。
+    const nameRoot =
+      Array.from(article.querySelectorAll("[data-testid='User-Name'],[data-anchor-to-hovered-child]"))
+        .find((node) => !isInsideQuoted(article, node)) ?? null;
     let display = "";
     let handle = "";
     if (nameRoot) {
@@ -201,8 +247,10 @@ export async function collectXBookmarkIDsInPage(
         ? `@${handle}`
         : display;
 
-    // 正文：合并全部 tweetText；长文走 Article 阅读视图；再不行才扫可见文本。
-    const textNodes = Array.from(article.querySelectorAll("[data-testid='tweetText']"));
+    // 正文：合并全部外层 tweetText 或新版 `div[lang]`；长文走 Article 阅读视图。
+    const textNodes = Array.from(
+      article.querySelectorAll("[data-testid='tweetText'], div[lang]"),
+    ).filter((node) => !isInsideQuoted(article, node));
     let text = textNodes
       .map((node) => (node.textContent ?? "").replace(/\s+/gu, " ").trim())
       .filter(Boolean)
@@ -220,7 +268,7 @@ export async function collectXBookmarkIDsInPage(
       // 图片帖有时正文还在，但不挂 tweetText；去掉名字/媒体/按钮区再取一段。
       const clone = article.cloneNode(true) as Element;
       for (const junk of Array.from(clone.querySelectorAll(
-        "[data-testid='User-Name'],[data-testid='tweetPhoto'],[data-testid='videoPlayer'],button,svg,time,[role='group']",
+        "[data-testid='User-Name'],[data-anchor-to-hovered-child],[data-slot='embedded-tweet-frame'],[data-testid='tweetPhoto'],[data-testid='videoPlayer'],button,svg,time,[role='group'],a[href*='/status/']",
       ))) {
         junk.remove();
       }
@@ -229,7 +277,9 @@ export async function collectXBookmarkIDsInPage(
     }
 
     const hasMedia = Boolean(
-      article.querySelector("[data-testid='tweetPhoto'],[data-testid='videoPlayer'],video"),
+      article.querySelector(
+        "[data-testid='tweetPhoto'],[data-testid='videoPlayer'],a[href*='/photo/'],img[src*='pbs.twimg.com/media/'],video",
+      ),
     );
     return { author, text, hasMedia };
   };
@@ -244,14 +294,25 @@ export async function collectXBookmarkIDsInPage(
   const mediaById = new Map<string, boolean>();
 
   const harvest = (): boolean => {
-    const articles = Array.from(document.querySelectorAll("article[data-testid='tweet']"));
+    const articles = Array.from(document.querySelectorAll("article[data-testid='tweet'], article"))
+      .filter((node) => !node.parentElement?.closest("article"));
     for (const article of articles) {
       let id: string | null = null;
-      const anchors = Array.from(article.querySelectorAll("a[href*='/status/']"));
+      const anchors = Array.from(article.querySelectorAll("a[href*='/status/']"))
+        .filter((anchor) => !isInsideQuoted(article, anchor));
       for (const anchor of anchors) {
         if (!anchor.querySelector("time")) continue;
         id = idFromHref(anchor.getAttribute("href"));
         if (id) break;
+      }
+      if (!id) {
+        for (const anchor of anchors) {
+          const href = (anchor.getAttribute("href") ?? "").split("?")[0]?.trim() ?? "";
+          if (!/^\/[A-Za-z0-9_]{1,15}\/status\/\d{8,25}\/?$/u.test(href)) continue;
+          if (!(anchor.textContent ?? "").trim()) continue;
+          id = idFromHref(href);
+          if (id) break;
+        }
       }
       if (!id) continue;
 

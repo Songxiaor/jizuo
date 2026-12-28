@@ -1728,6 +1728,13 @@ struct MainWindowLaunchGuard: ViewModifier {
             await historyModel.enqueueAutomaticTranscriptionForNewlyCapturedVideo(taskID: taskID)
           }
         }
+        if value.allowsAutomaticEnrichment,
+           value.document.platform == "x",
+           value.document.sourceLabel == "Current page DOM" {
+          Task { @MainActor in
+            await manualLink.enrichDegradedXBrowserCaptureIfNeeded(value)
+          }
+        }
         // B 站 SPA 站内切视频时 window.__playinfo__ 可能是旧视频的，扩展会安全放弃并回退
         // blob_or_mse；这里用既有公开 playurl 刷新器在后台补回可播直链（含伴随音轨）。
         if let descriptor = value.mediaDescriptor,
@@ -2083,6 +2090,9 @@ struct MainWindowLaunchGuard: ViewModifier {
             manualLink.onBatchVideoDownloaded = { [weak localImport] taskID in
               guard providerSettings.autoTranscribeNewCaptures else { return }
               localImport?.enqueueAutomaticTranscription(taskID: taskID, name: "批量保存的视频")
+            }
+            manualLink.onCommentsAttached = { [weak historyModel] taskID in
+              historyModel?.historyMetadataChanged(taskID: taskID)
             }
             localImport.isAutomaticTranscriptionEnabled = { providerSettings.autoTranscribeNewCaptures }
             // 浏览器代抓同一链接重抓、作者换了视频：和批量/手动重抓共用这条本机转写队列。

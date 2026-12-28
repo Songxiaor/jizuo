@@ -187,7 +187,17 @@ export function rankCandidates(items: DouyinIdCandidate[]): DouyinIdCandidate[] 
   );
 }
 
-/** Strip the common Douyin browser title suffix. */
+/** Collapse exact duplicate phrase tails such as `一人公司：全流程落地方案 全流程落地方案`. */
+export function collapseRepeatedTitleTail(value: string): string {
+  let result = value.replace(/\s+/gu, " ").trim();
+  const repeatedSuffix = result.match(/^(.*?)(.{6,40}?)\s+\2$/u);
+  if (repeatedSuffix) {
+    result = `${repeatedSuffix[1] ?? ""}${repeatedSuffix[2] ?? ""}`.trim();
+  }
+  return result;
+}
+
+/** Strip the common Douyin browser title suffix and duplicated phrase tails. */
 export function normalizeDouyinTitle(title: string): string {
   const cleaned = String(title || "")
     .replace(/\s+-\s+抖音.*$/u, "")
@@ -195,7 +205,7 @@ export function normalizeDouyinTitle(title: string): string {
     // text when read via textContent; it is chrome, not content.
     .replace(/(?:…|\.{3})?\s*展开$/u, "")
     .trim();
-  return stripTrailingDouyinHashtags(cleaned);
+  return collapseRepeatedTitleTail(stripTrailingDouyinHashtags(cleaned));
 }
 
 /**

@@ -10380,6 +10380,7 @@ private struct HistoryDetailView: View, Equatable {
     if snapshot.platform == "applenotes" {
       cleaned = AppleNoteHTML.mergingFragmentedHeadings(cleaned.components(separatedBy: "\n")).joined(separator: "\n")
     }
+    cleaned = CapturedSourceBodyPresentation.cleaningDegradedXDOMBody(cleaned, platform: snapshot.platform)
     cleaned = MarkdownNoteFrontmatter.strippingViewCountUnderLeadingHeading(cleaned)
     var body = CapturedSourceBodyPresentation.strippingEchoedOpening(title: title, from: cleaned, style: style)
     // 标题翻译成中文后，正文开头那行英文原标题和上面的标题不再「同一句话」，
@@ -10393,6 +10394,11 @@ private struct HistoryDetailView: View, Equatable {
     if showsCaptionTitleAbove, snapshot.id == latestSourceSnapshot?.id {
       body = CapturedSourceBodyPresentation.strippingLeadingLine(body, equalTo: readingPrimaryTitle)
     }
+    body = CapturedSourceBodyPresentation.hoistingSocialNoteGallery(
+      body,
+      platform: snapshot.platform,
+      hasVideo: localMediaFileURL != nil || detail.media != nil
+    )
     // 线条画的图要在「按行分段」之前包成代码块：X 配文每行之间会插空行，插完图就散成一行一行、
     // 再也认不出来（2026-10-07 检查：流程图按宋体一行行印出来）。
     body = MarkdownPresentation.fencingTextDiagrams(body)

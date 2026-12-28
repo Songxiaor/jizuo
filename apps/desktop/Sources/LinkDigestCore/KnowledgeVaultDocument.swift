@@ -118,10 +118,11 @@ public enum KnowledgeVaultRenderer {
     // `modelInput` 是分层正文的唯一真相源，导出、总结、翻译都该走它。
     let layered = LayeredSourceDocument.modelInput(from: scope)
       .trimmingCharacters(in: .whitespacesAndNewlines)
-    let bodyText = layered.isEmpty
+    let rawBodyText = layered.isEmpty
       ? (note.body.isEmpty ? (snapshot?.bodyText ?? "") : note.body)
         .trimmingCharacters(in: .whitespacesAndNewlines)
       : layered
+    let bodyText = Self.expandingQuotedTweetMarkers(in: rawBodyText)
     let bodyHeader = "\n## 原文\n\n"
     // 原文预算 = 文件硬上限扣掉已经确定的部分，再和原文自身上限取小。
     // 截断按最终文件的字节数算，不是只按正文算——frontmatter 和摘要也占预算。
@@ -155,6 +156,46 @@ public enum KnowledgeVaultRenderer {
       maximumUTF8ByteCount: maximumTitleUTF8ByteCount
     )
     return "\(dayStamp(capturedMilliseconds(projection), timeZone: timeZone))_\(safeTitle).md"
+  }
+
+  /// 将内部引用推文标记 `<!--LDQUOTE ...-->...<!--/LDQUOTE-->` 转为标准 Markdown 引用块，
+  /// 确保导进 Obsidian 或交给外部 Agent 的文档不残留私有 HTML 注释。
+  static func expandingQuotedTweetMarkers(in markdown: String) -> String {
+    guard markdown.contains("<!--LDQUOTE") else { return markdown }
+    var output = ""
+    var rest = markdown[...]
+    while let start = rest.range(of: "<!--LDQUOTE"),
+          let headerClose = rest.range(of: "-->", range: start.upperBound..<rest.endIndex),
+          let end = rest.range(of: "<!--/LDQUOTE-->", range: headerClose.upperBound..<rest.endIndex) {
+      output += rest[..<start.lowerBound]
+      let header = String(rest[start.upperBound..<headerClose.lowerBound])
+      let inner = String(rest[headerClose.upperBound..<end.lowerBound])
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      func attr(_ name: String) -> String? {
+        guard let r = header.range(of: "\(name)=\""),
+              let c = header.range(of: "\"", range: r.upperBound..<header.endIndex)
+        else { return nil }
+        let v = String(header[r.upperBound..<c.lowerBound]).trimmingCharacters(in: .whitespaces)
+        return v.isEmpty ? nil : v
+      }
+      var quoteLines: [String] = []
+      let author = attr("author")
+      let url = attr("url")
+      if author != nil || url != nil {
+        let who = author.map { "**\($0)**" } ?? "**引用原帖**"
+        let link = url.map { "（[查看原推](\($0))）" } ?? ""
+        quoteLines.append("> \(who)\(link)")
+        if !inner.isEmpty { quoteLines.append(">") }
+      }
+      for line in inner.components(separatedBy: "\n") {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        quoteLines.append(trimmed.isEmpty ? ">" : "> \(line)")
+      }
+      output += quoteLines.joined(separator: "\n")
+      rest = rest[end.upperBound...]
+    }
+    output += rest
+    return output
   }
 
   public static func digestURL(_ taskID: TaskID) -> String {

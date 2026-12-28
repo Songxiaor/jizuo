@@ -1,5 +1,40 @@
 import { describe, expect, it } from "vitest";
-import { syncResultTip } from "../src/entrypoints/x-timeline";
+import { findActionBarAndBookmark, syncResultTip } from "../src/entrypoints/x-timeline";
+
+function fakeElement(options: {
+  ariaLabel?: string;
+  closestMatch?: boolean;
+  groups?: Element[];
+  buttons?: Element[];
+  bookmarkMatch?: Element | null;
+} = {}): Element {
+  return {
+    getAttribute: (name: string) => (name === "aria-label" ? (options.ariaLabel ?? null) : null),
+    closest: () => (options.closestMatch ? ({} as Element) : null),
+    querySelector: (selector: string) => {
+      if (selector.includes("bookmark")) return options.bookmarkMatch ?? null;
+      return null;
+    },
+    querySelectorAll: (selector: string) => {
+      if (selector === "[role='group']") return options.groups ?? [];
+      if (selector === "button") return options.buttons ?? [];
+      return [];
+    },
+  } as unknown as Element;
+}
+
+describe("findActionBarAndBookmark", () => {
+  it("skips a video player's role=group and finds the engagement bar containing the bookmark button", () => {
+    const pauseButton = fakeElement({ ariaLabel: "暂停" });
+    const videoGroup = fakeElement({ buttons: [pauseButton] });
+    const bookmarkButton = fakeElement({ ariaLabel: "5525 次加入书签。加入书签" });
+    const engagementGroup = fakeElement({ buttons: [bookmarkButton] });
+    const article = fakeElement({ groups: [videoGroup, engagementGroup] });
+
+    const found = findActionBarAndBookmark(article);
+    expect(found).toEqual({ actionBar: engagementGroup, bookmark: bookmarkButton });
+  });
+});
 
 describe("syncResultTip", () => {
   it("排队成功与已在库分开报，不把「没排队」说成失败", () => {

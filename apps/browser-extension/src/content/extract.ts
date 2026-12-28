@@ -1016,7 +1016,7 @@ export function extractXiaohongshuPage(documentLike: Document): ExtractedPage {
     || note.querySelector("#detail-desc, .note-content .desc, .desc")?.textContent?.trim()
     || "")
     .split(/\n+/u)
-    .map((line) => line.trim())
+    .map((line) => line.replace(/[\t\u00a0]+/gu, " ").trim())
     .filter(Boolean)
     .join("\n")
     .trim();
@@ -1058,14 +1058,14 @@ export function extractXiaohongshuPage(documentLike: Document): ExtractedPage {
 }
 
 /**
- * X status posts: walk the main tweet in document order (text ↔ photos interleaved).
- * Author / time / engagement → frontmatter only when a stable parse succeeds.
+ * X status posts: walk the main tweet in document order (text ↔ photos interleaved,
+ * embedded quoted tweet emitted as a structured LDQUOTE card).
+ * Supports both legacy React-Native-Web (`data-testid="tweet"`) and the 2026-12
+ * Tailwind/Base-UI X web frontend (`@container/post`, `data-slot="embedded-tweet-frame"`).
  */
 function extractXStatusPage(documentLike: Document): ExtractedPage {
   const baseHref = documentLike.location.href;
-  const article =
-    documentLike.querySelector("article[data-testid='tweet']") ??
-    documentLike.querySelector("article");
+  const article = findFocalXArticle(documentLike, baseHref);
 
   const meta = resolveXStatusMetadata(documentLike, article);
   const body = buildXStatusBody(documentLike, article, baseHref);
@@ -1077,10 +1077,18 @@ function extractXStatusPage(documentLike: Document): ExtractedPage {
   const text = `${header}${body}`.trim();
   // X long-form articles carry an explicit title node — always the full
   // headline, unlike tab titles which browsers truncate and prefix.
-  const articleTitle = documentLike
+  const quotedFrames = article ? findXQuotedTweetFrames(article) : [];
+  const legacyArticleTitle = documentLike
     .querySelector("[data-testid='twitter-article-title']")
     ?.textContent?.replace(/\s+/g, " ")
     .trim();
+  const newXArticleTitle = article
+    ? Array.from(article.querySelectorAll("h1"))
+      .find((h) => !isWithinAnyElement(h, quotedFrames))
+      ?.textContent?.replace(/\s+/g, " ")
+      .trim()
+    : undefined;
+  const articleTitle = legacyArticleTitle || newXArticleTitle;
   // page() would re-resolve title from DOM; set short display title explicitly.
   const postText = firstProseFromMarkdown(body);
   const shortTitle =
@@ -1094,6 +1102,93 @@ function extractXStatusPage(documentLike: Document): ExtractedPage {
     characterCount: [...cleaned].length,
     method: "rendered_dom",
   };
+}
+
+function xStatusIDFromHref(rawHref: string | null | undefined): string | undefined {
+  if (!rawHref) return undefined;
+  return rawHref.match(/\/status(?:es)?\/(\d{1,25})(?:\/|$|[?#])/u)?.[1];
+}
+
+function isNestedXArticleNode(node: Element): boolean {
+  let current: Node | null = node.parentNode;
+  while (current && current.nodeType === 1) {
+    const el = current as Element;
+    const tag = (el.tagName ?? "").toLowerCase();
+    if (tag === "article" || el.getAttribute?.("data-slot") === "embedded-tweet-frame") {
+      return true;
+    }
+    current = current.parentNode;
+  }
+  return false;
+}
+
+function isWithinAnyElement(node: Node | null | undefined, containers: readonly Element[]): boolean {
+  if (!node || containers.length === 0) return false;
+  let current: Node | null | undefined = node;
+  while (current) {
+    if (current.nodeType === 1 && containers.includes(current as Element)) return true;
+    current = current.parentNode;
+  }
+  return false;
+}
+
+/**
+ * Locate embedded quote-tweet cards inside a tweet `<article>` so their author,
+ * prose, and media become an `<!--LDQUOTE-->` card instead of leaking into the
+ * outer post body.
+ */
+function findXQuotedTweetFrames(root: Element | null): Element[] {
+  if (!root) return [];
+  const candidates: Element[] = [
+    ...Array.from(root.querySelectorAll("[data-slot='embedded-tweet-frame']")),
+    ...Array.from(root.querySelectorAll("[data-testid='quoteTweet']")),
+  ];
+  for (const nestedArticle of Array.from(root.querySelectorAll("article"))) {
+    if (nestedArticle !== root) candidates.push(nestedArticle);
+  }
+  for (const linkCard of Array.from(root.querySelectorAll("[role='link']"))) {
+    if (
+      linkCard !== root
+      && linkCard.querySelector("[data-testid='User-Name']")
+      && (linkCard.querySelector("[data-testid='tweetText']") || linkCard.querySelector("[data-testid='tweetPhoto']"))
+    ) {
+      candidates.push(linkCard);
+    }
+  }
+  const topFrames: Element[] = [];
+  for (const candidate of candidates) {
+    if (topFrames.includes(candidate)) continue;
+    if (isWithinAnyElement(candidate.parentNode, topFrames)) continue;
+    // Remove any previously added inner node that this outer frame wraps.
+    for (let i = topFrames.length - 1; i >= 0; i -= 1) {
+      if (isWithinAnyElement(topFrames[i]!.parentNode, [candidate])) {
+        topFrames.splice(i, 1);
+      }
+    }
+    topFrames.push(candidate);
+  }
+  return topFrames;
+}
+
+function findFocalXArticle(documentLike: Document, baseHref: string): Element | null {
+  const targetID = xStatusIDFromHref(baseHref);
+  const allArticles = Array.from(documentLike.querySelectorAll("article"))
+    .filter((candidate) => !isNestedXArticleNode(candidate));
+  if (targetID && allArticles.length > 0) {
+    for (const candidate of allArticles) {
+      const quoted = findXQuotedTweetFrames(candidate);
+      const links = Array.from(candidate.querySelectorAll("a[href*='/status/']"))
+        .filter((anchor) => !isWithinAnyElement(anchor, quoted));
+      if (links.some((anchor) => xStatusIDFromHref(anchor.getAttribute("href")) === targetID)) {
+        return candidate;
+      }
+    }
+  }
+  return (
+    documentLike.querySelector("article[data-testid='tweet']")
+    ?? allArticles[0]
+    ?? documentLike.querySelector("article")
+  );
 }
 
 /**
@@ -1206,9 +1301,25 @@ export function collectXStatusBlocksInOrder(root: Element, baseHref: string): st
       const el = node as Element;
       const tag = el.tagName.toLowerCase();
       const testId = el.getAttribute("data-testid") ?? "";
-      if (testId === "tweetPhoto" || testId === "videoPlayer") {
+      if (testId === "tweetPhoto" || testId === "videoPlayer" || tag === "img") {
         flushProse();
         emitMedia(el);
+        return;
+      }
+      if (tag === "a") {
+        if (el.querySelector?.("img")) {
+          flushProse();
+          emitMedia(el);
+          return;
+        }
+        const linkParts: string[] = [];
+        const collectLinkText = (child: Node): void => {
+          if (child.nodeType === 3) linkParts.push((child.textContent ?? "").replace(/\u00a0/g, " "));
+          else if (child.nodeType === 1) Array.from(child.childNodes ?? []).forEach(collectLinkText);
+        };
+        Array.from(el.childNodes ?? []).forEach(collectLinkText);
+        const formatted = formatXExpandedLink(el, linkParts.join(""));
+        if (formatted) proseParts.push(formatted);
         return;
       }
       if (testId === "markdown-code-block") {
@@ -1241,12 +1352,13 @@ export function collectXStatusBlocksInOrder(root: Element, baseHref: string): st
         return;
       }
       if (tag === "ul" || tag === "ol") {
-        const items = Array.from(el.children).filter((child) => child.tagName.toLowerCase() === "li");
+        const items = Array.from(el.children ?? el.childNodes ?? [])
+          .filter((child) => (child as Node).nodeType === 1 && ((child as Element).tagName ?? "").toLowerCase() === "li") as Element[];
         if (items.length > 0) {
           flushProse();
           const lines = items.map((item, index) => {
             const prefix = tag === "ol" ? `${index + 1}.` : "-";
-            return `${prefix} ${(item.textContent ?? "").replace(/\s+/g, " ").trim()}`;
+            return `${prefix} ${extractXTextWithBreaks(item).replace(/\s+/g, " ").trim()}`;
           });
           appendMarkdownBlock(lines.join("\n"), lines.join(" "));
           return;
@@ -1281,35 +1393,101 @@ export function collectXStatusBlocksInOrder(root: Element, baseHref: string): st
     flushProse();
   };
 
-  // X long-form posts have no tweetText nodes. Their read-view container is the
-  // smallest stable scope that contains both article prose and inline media.
-  const richArticle = root.querySelector("[data-testid='twitterArticleReadView']");
+  const quotedFrames = root.tagName.toLowerCase() === "article" ? findXQuotedTweetFrames(root) : [];
+
+  // X long-form posts have no tweetText nodes. Legacy X wraps them in
+  // `twitterArticleReadView`; 2026-12 Tailwind/Base-UI X renders semantic
+  // `<h1>` + `<h3>` + `<ol>` + `<img>` directly inside the `<h1>`'s parent container.
+  const newXArticleContainer = (() => {
+    const h1 = Array.from(root.querySelectorAll("h1"))
+      .find((node) => !isWithinAnyElement(node, quotedFrames));
+    if (!h1) return null;
+    const parent = h1.parentNode;
+    if (!parent || parent.nodeType !== 1 || parent === root) return null;
+    return parent as Element;
+  })();
+  const richArticle =
+    root.querySelector("[data-testid='twitterArticleReadView']")
+    ?? newXArticleContainer;
   if (richArticle) {
     walkRichArticleInOrder(richArticle);
-    // The read view appends a Premium upsell row after the article body;
-    // it is page chrome, not the author's prose.
+    // The read view appends a Premium upsell row and a reading-time badge;
+    // both are page chrome, not the author's prose.
     const kept = dropXArticleUpsellBlocks(blocks);
     prependXArticleCoverIfMissing(kept, root, richArticle, baseHref);
     if (kept.length > 0) return kept;
   }
 
-  const nodes = Array.from(
+  const legacyNodes = Array.from(
     root.querySelectorAll(
       "[data-testid='tweetText'], [data-testid='tweetPhoto'], [data-testid='videoPlayer']",
     ),
-  );
-  for (const node of nodes) {
-    const testId = node.getAttribute("data-testid") ?? "";
-    if (testId === "tweetText") {
-      appendProse(extractXTextWithBreaks(node));
-      continue;
+  ).filter((node) => !isWithinAnyElement(node, quotedFrames));
+
+  if (legacyNodes.length > 0) {
+    for (const node of legacyNodes) {
+      const testId = node.getAttribute("data-testid") ?? "";
+      if (testId === "tweetText") {
+        appendProse(extractXTextWithBreaks(node));
+        continue;
+      }
+      if (testId === "tweetPhoto" || testId === "videoPlayer") emitMedia(node);
     }
-    if (testId === "tweetPhoto" || testId === "videoPlayer") emitMedia(node);
+  } else if (root.tagName.toLowerCase() !== "html") {
+    // 2026-12 X Tailwind/Base-UI frontend: walk outer tweet prose (`div[lang]`)
+    // and post media (`a[href*='/photo/']`, `a[data-engagement-action='media']`,
+    // `img`, `video`) in document order while skipping quoted frames and UI chrome.
+    const walkNewXPost = (node: Node): void => {
+      if (node.nodeType !== 1) return;
+      const el = node as Element;
+      if (quotedFrames.includes(el)) return;
+      const tag = (el.tagName ?? "").toLowerCase();
+      if (
+        tag === "script"
+        || tag === "style"
+        || tag === "noscript"
+        || tag === "template"
+        || tag === "button"
+        || tag === "svg"
+        || tag === "nav"
+      ) {
+        return;
+      }
+      if (
+        el.getAttribute("role") === "group"
+        || el.getAttribute("data-post-avatar") !== null
+        || el.getAttribute("data-anchor-to-hovered-child") !== null
+      ) {
+        return;
+      }
+      if (tag === "div" && el.getAttribute("lang")) {
+        appendProse(extractXTextWithBreaks(el));
+        return;
+      }
+      if (
+        (tag === "a" && (
+          /\/photo\/\d+/u.test(el.getAttribute("href") ?? "")
+          || el.getAttribute("data-engagement-action") === "media"
+        ))
+        || tag === "video"
+        || (tag === "img" && /pbs\.twimg\.com\/media\//iu.test(el.getAttribute("src") ?? el.getAttribute("srcset") ?? ""))
+      ) {
+        emitMedia(el);
+        return;
+      }
+      Array.from(el.childNodes ?? []).forEach(walkNewXPost);
+    };
+    walkNewXPost(root);
+  }
+
+  for (const quoteFrame of quotedFrames) {
+    const quoteBlock = buildXQuotedTweetMarkdown(quoteFrame, baseHref);
+    if (quoteBlock) blocks.push(quoteBlock);
   }
 
   // 帖子还没渲染出来时 root 是整个文档：刮下来只有导航、推荐和 <head> 里的样式，
   // 不如交给调用方退回标签页标题。
-  if (!textChunks.length && root.tagName.toLowerCase() !== "html") {
+  if (!textChunks.length && quotedFrames.length === 0 && root.tagName.toLowerCase() !== "html") {
     const scrubbed = scrubXArticleChrome(root.cloneNode(true) as Element);
     const scrubProse = formatXPostProse(extractXTextWithBreaks(scrubbed));
     const scrubKey = scrubProse.replace(/\s+/g, " ").trim();
@@ -1321,10 +1499,72 @@ export function collectXStatusBlocksInOrder(root: Element, baseHref: string): st
   return blocks;
 }
 
+function buildXQuotedTweetMarkdown(quoteFrame: Element, baseHref: string): string | null {
+  const author = parseXAuthor(quoteFrame, []);
+  const published = parseXQuotedDateLabel(quoteFrame);
+  const headerAuthor = [author, published].filter(Boolean).join(" · ");
+  const rawHref =
+    quoteFrame.getAttribute("data-href")?.trim()
+    || Array.from(quoteFrame.querySelectorAll("a[href*='/status/']"))
+      .map((anchor) => anchor.getAttribute("href")?.trim() ?? "")
+      .find(Boolean)
+    || "";
+  const cleanStatusPath = rawHref.replace(/\/(?:photo|video|analytics|quotes|retweets|likes)(?:\/.*)?$/iu, "");
+  const quotedURL = cleanStatusPath ? (absoluteUrl(cleanStatusPath, baseHref) ?? "") : "";
+
+  const innerBlocks: string[] = [];
+  const seenText: string[] = [];
+  const seenPhotos = new Set<string>();
+
+  const proseNodes = [
+    ...Array.from(quoteFrame.querySelectorAll("[data-testid='tweetText']")),
+    ...Array.from(quoteFrame.querySelectorAll("div[lang]")),
+  ];
+  for (const node of proseNodes) {
+    const prose = formatXPostProse(extractXTextWithBreaks(node));
+    const key = prose.replace(/\s+/gu, " ").trim();
+    if (!key || seenText.includes(key)) continue;
+    seenText.push(key);
+    innerBlocks.push(prose);
+  }
+
+  for (const img of Array.from(quoteFrame.querySelectorAll("img"))) {
+    const href = resolveResponsiveImageURL(img, baseHref)
+      || absoluteUrl(img.getAttribute("src") ?? "", baseHref);
+    if (!href || isXProfileChromeImageURL(href) || isXVideoThumbnailURL(href)) continue;
+    const dedupe = xMediaDedupeKey(href);
+    if (seenPhotos.has(dedupe)) continue;
+    seenPhotos.add(dedupe);
+    innerBlocks.push(`![](${href})`);
+  }
+
+  if (innerBlocks.length === 0) return null;
+  const esc = (value: string) => value.replace(/"/gu, "'").replace(/\s+/gu, " ").trim();
+  const attrs = [
+    headerAuthor ? `author="${esc(headerAuthor)}"` : "",
+    quotedURL ? `url="${esc(quotedURL)}"` : "",
+  ].filter(Boolean).join(" ");
+  return `<!--LDQUOTE${attrs ? ` ${attrs}` : ""}-->\n${innerBlocks.join("\n\n")}\n<!--/LDQUOTE-->`;
+}
+
+function parseXQuotedDateLabel(quoteFrame: Element): string | undefined {
+  const timeEl = quoteFrame.querySelector("time");
+  const timeText = timeEl?.textContent?.replace(/\s+/gu, " ").trim();
+  if (timeText) return timeText;
+  for (const trigger of Array.from(quoteFrame.querySelectorAll("[data-base-ui-tooltip-trigger]"))) {
+    const label = (trigger.textContent ?? "").replace(/\s+/gu, " ").trim();
+    if (/^(?:\d{4}年)?\d{1,2}月\d{1,2}日$|^(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}(?:,\s*\d{4})?$|^\d+\s*(?:秒|分钟|小时|天|s|m|h|d)$/iu.test(label)) {
+      return label;
+    }
+  }
+  return undefined;
+}
+
 // The read-view upsell renders as one merged block or as two separate
-// blocks ("想发布自己的文章？" + "升级为 Premium"); both shapes are chrome.
+// blocks ("想发布自己的文章？" + "升级为 Premium"); new X Articles also emit
+// a standalone reading-time badge ("2 分钟阅读" / "3 min read") under the H1.
 const X_ARTICLE_UPSELL_PATTERN =
-  /^(?:想发布自己的文章[？?]?(?:\s*升级为\s*Premium。?)?|升级为\s*Premium。?|Want to publish your own Articles\??(?:\s*Upgrade to Premium\.?)?|Upgrade to Premium\.?)$/iu;
+  /^(?:想发布自己的文章[？?]?(?:\s*升级为\s*Premium。?)?|升级为\s*Premium。?|Want to publish your own Articles\??(?:\s*Upgrade to Premium\.?)?|Upgrade to Premium\.?|\d+\s*(?:分钟阅读|min(?:s|utes)?\s*read))$/iu;
 
 function dropXArticleUpsellBlocks(blocks: string[]): string[] {
   return blocks.filter((block) => !X_ARTICLE_UPSELL_PATTERN.test(block.replace(/\s+/g, " ").trim()));
@@ -1383,7 +1623,31 @@ function xPhotoURLFromNode(node: Element, baseHref: string): string | null {
   return null;
 }
 
-/** Prefer real line breaks from the DOM; soft-wrap Chinese walls when X gives one blob. */
+function formatXExpandedLink(anchor: Element, rawLabel: string): string {
+  const label = rawLabel.replace(/\s+/gu, " ").trim();
+  if (!label) return "";
+  const titleAttr = (anchor.getAttribute?.("title") ?? "").trim();
+  const hrefAttr = (anchor.getAttribute?.("href") ?? "").trim();
+  const expanded = /^https?:\/\//iu.test(titleAttr)
+    ? titleAttr
+    : /^https?:\/\//iu.test(hrefAttr)
+      ? hrefAttr
+      : "";
+  if (!expanded) return label;
+  let visible = label;
+  if (!/^https?:\/\/t\.co\//iu.test(expanded)) {
+    const looksTruncatedURL = /[…]$|\.\.\.$/u.test(label)
+      || /^(?:https?:\/\/)?[a-z0-9.-]+\.[a-z]{2,}(?:\/\S*)?$/iu.test(label);
+    if (looksTruncatedURL) {
+      const cleaned = expanded.replace(/^https?:\/\/(?:www\.)?/iu, "").replace(/\/$/u, "");
+      visible = cleaned.length <= 76 ? cleaned : `${cleaned.slice(0, 73)}…`;
+    }
+  }
+  const safeLabel = visible.replace(/[[\]]/gu, "").trim();
+  return safeLabel ? `[${safeLabel}](${expanded})` : expanded;
+}
+
+/** Prefer real line breaks from the DOM; preserve expanded external links; soft-wrap Chinese walls when X gives one blob. */
 export function extractXTextWithBreaks(root: Element): string {
   const parts: string[] = [];
   const walk = (node: {
@@ -1406,6 +1670,18 @@ export function extractXTextWithBreaks(root: Element): string {
     if (tag === "img" || tag === "svg" || tag === "button" || tag === "time") return;
     // 不给人看的节点：样式表、脚本等的文字是代码（2026-09-29 X 帖子摘录出现 `input::placeholder {…}`）。
     if (tag === "style" || tag === "script" || tag === "noscript" || tag === "template" || tag === "head") return;
+    if (tag === "a") {
+      if (el.querySelector?.("img")) return;
+      const anchorParts: string[] = [];
+      const collectText = (child: Node): void => {
+        if (child.nodeType === 3) anchorParts.push((child.textContent ?? "").replace(/\u00a0/gu, " "));
+        else if (child.nodeType === 1) Array.from(child.childNodes ?? []).forEach(collectText);
+      };
+      Array.from(el.childNodes ?? []).forEach(collectText);
+      const formatted = formatXExpandedLink(el, anchorParts.join(""));
+      if (formatted) parts.push(formatted);
+      return;
+    }
     const block = tag === "p" || tag === "div" || tag === "li" || tag === "blockquote" || /^h[1-6]$/.test(tag);
     if (block) parts.push("\n");
     Array.from(el.childNodes).forEach((child) => walk(child));
@@ -1440,12 +1716,33 @@ export function formatXPostProse(raw: string): string {
   return value;
 }
 
-/** Short list/reading title — never the whole post wall. */
+function clipAtWordBoundary(value: string, limit: number): string {
+  const chars = [...value];
+  if (chars.length <= limit) return value.trim();
+  const isAsciiWord = (ch: string | undefined) => Boolean(ch && /[A-Za-z0-9_.-]/u.test(ch));
+  let end = limit;
+  if (isAsciiWord(chars[limit - 1]) && isAsciiWord(chars[limit])) {
+    let cursor = limit - 1;
+    while (cursor >= Math.floor(limit / 2) && isAsciiWord(chars[cursor])) {
+      cursor -= 1;
+    }
+    if (cursor >= Math.floor(limit / 2)) {
+      end = cursor + 1;
+    }
+  }
+  const clipped = chars.slice(0, end).join("").replace(/[\s.…]+$/u, "").trim();
+  return `${clipped}…`;
+}
+
+/** Short list/reading title — never the whole post wall, and never cutting an English word in half. */
 export function formatXDisplayTitle(postText: string, pageOrTabTitle = ""): string {
   const fromTab = cleanXPageTitle(pageOrTabTitle);
   if (fromTab && fromTab.length <= 48) return fromTab;
 
-  const prose = postText.replace(/\s+/g, " ").trim();
+  const prose = postText
+    .replace(/\[([^\]]+)\]\([^)]+\)/gu, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
   if (!prose) return fromTab;
 
   // Prefer first sentence when punctuation exists.
@@ -1461,36 +1758,38 @@ export function formatXDisplayTitle(postText: string, pageOrTabTitle = ""): stri
   );
   if (soft?.[1]) return soft[1].trim();
 
-  const clipped = prose.slice(0, 36).trim();
-  return prose.length > 36 ? `${clipped}…` : clipped;
+  return prose.length > 36 ? clipAtWordBoundary(prose, 36) : prose;
 }
 
 function firstProseFromMarkdown(markdown: string): string {
-  for (const line of markdown.split("\n")) {
+  const withoutQuotes = markdown.replace(/<!--LDQUOTE[\s\S]*?<!--\/LDQUOTE-->/gu, "");
+  for (const line of withoutQuotes.split("\n")) {
     const t = line.trim();
-    if (!t || t.startsWith("![") || /^`{3,}/.test(t) || t === "---") continue;
-    if (/^(author|published|likes|replies|reposts):/i.test(t)) continue;
+    if (!t || t.startsWith("![") || t.startsWith("<!--") || /^`{3,}/.test(t) || t === "---") continue;
+    if (/^(author|published|likes|replies|reposts|comments|shares|collects|views):/i.test(t)) continue;
     return t.replace(/^#{1,6}\s+/, "");
   }
   // Multi-line first paragraph
-  const withoutImages = markdown
+  const withoutImages = withoutQuotes
     .split("\n")
-    .filter((l) => !l.trim().startsWith("!["))
+    .filter((l) => !l.trim().startsWith("![") && !l.trim().startsWith("<!--"))
     .join("\n");
   return withoutImages.replace(/^---[\s\S]*?---\n*/, "").trim();
 }
 
-/** Strip author row, timestamps, action bars, and media so remaining text is the post. */
+/** Strip author row, timestamps, action bars, quoted frames, and media so remaining text is the post. */
 function scrubXArticleChrome(root: Element): Element {
   root
     .querySelectorAll(
       "[data-testid='User-Name'],[data-testid='tweetPhoto'],[data-testid='videoPlayer']," +
         "[data-testid='card.wrapper'],[data-testid='like'],[data-testid='unlike']," +
         "[data-testid='reply'],[data-testid='retweet'],[data-testid='unretweet']," +
-        "[data-testid='bookmark'],time,button,svg",
+        "[data-testid='bookmark'],[data-post-avatar],[data-anchor-to-hovered-child]," +
+        "[data-slot='embedded-tweet-frame'],[data-testid='quoteTweet'],time,button,svg",
     )
     .forEach((node) => node.remove());
   root.querySelectorAll("[role='group']").forEach((node) => node.remove());
+  root.querySelectorAll("a[href*='/status/']").forEach((node) => node.remove());
   root.querySelectorAll("img").forEach((img) => {
     const src = img.getAttribute("src") ?? "";
     if (isXProfileChromeImageURL(src) || src.includes("profile_images")) img.remove();
@@ -1514,12 +1813,11 @@ export function cleanXPageTitle(raw: string): string {
   value = value.replace(/^[\s"'“”«»「『]+|[\s"'“”«»」』]+$/gu, "").trim();
   if (!value || /^x$/i.test(value) || /^@?[A-Za-z0-9_]{1,15}$/.test(value)) return "";
   // Tab titles should stay short hooks, not full posts. Cut at sentence
-  // punctuation only — cutting at the first space truncated English titles
-  // down to their first words.
+  // punctuation or word boundary — never split an English word in half.
   if (value.length > 48) {
     const sentence = value.match(/^(.{4,48}?)[。！？!?]/u);
     if (sentence?.[1]) return sentence[1].trim();
-    return `${value.slice(0, 36).trim()}…`;
+    return clipAtWordBoundary(value, 36);
   }
   return value;
 }
@@ -1649,26 +1947,33 @@ export function resolveXStatusMetadata(
   likes?: string;
   replies?: string;
   reposts?: string;
+  collects?: string;
+  views?: string;
 } {
   const scope = article ?? documentLike;
+  const quotedFrames = article ? findXQuotedTweetFrames(article) : [];
   const metadata: {
     author?: string;
     published?: string;
     likes?: string;
     replies?: string;
     reposts?: string;
+    collects?: string;
+    views?: string;
   } = {};
 
-  const author = parseXAuthor(scope);
+  const author = parseXAuthor(scope, quotedFrames);
   if (author) metadata.author = author;
 
-  const published = parseXPublished(scope);
+  const published = parseXPublished(scope, quotedFrames, documentLike.location?.href);
   if (published) metadata.published = published;
 
-  const engagement = parseXEngagement(scope);
+  const engagement = parseXEngagement(scope, quotedFrames);
   if (engagement.likes) metadata.likes = engagement.likes;
   if (engagement.replies) metadata.replies = engagement.replies;
   if (engagement.reposts) metadata.reposts = engagement.reposts;
+  if (engagement.collects) metadata.collects = engagement.collects;
+  if (engagement.views) metadata.views = engagement.views;
 
   return metadata;
 }
@@ -1689,39 +1994,66 @@ const X_RESERVED_PATHS = new Set([
   "share",
 ]);
 
-function parseXAuthor(scope: ParentNode): string | undefined {
-  const userName = scope.querySelector("[data-testid='User-Name']");
-  if (!userName) return undefined;
+function parseXAuthor(scope: ParentNode, excludedFrames: readonly Element[] = []): string | undefined {
+  const userName = Array.from(scope.querySelectorAll("[data-testid='User-Name']"))
+    .find((node) => !isWithinAnyElement(node, excludedFrames));
 
   let display: string | undefined;
   let handle: string | undefined;
 
-  userName.querySelectorAll("a[href]").forEach((link) => {
-    const href = (link.getAttribute("href") ?? "").trim();
-    const pathMatch = href.match(/^\/@?([A-Za-z0-9_]{1,15})(?:\/|$|\?)/);
-    const pathHandle = pathMatch?.[1];
-    if (pathHandle && !X_RESERVED_PATHS.has(pathHandle.toLowerCase())) {
-      handle = pathHandle;
+  const absorbLinks = (links: readonly Element[]) => {
+    for (const link of links) {
+      const href = (link.getAttribute("href") ?? "").trim();
+      const pathMatch = href.match(/^\/@?([A-Za-z0-9_]{1,15})(?:\/|$|\?)/);
+      const pathHandle = pathMatch?.[1];
+      if (pathHandle && !X_RESERVED_PATHS.has(pathHandle.toLowerCase())) {
+        handle = handle || pathHandle;
+      }
+      const label = (link.textContent ?? "").replace(/\s+/g, " ").trim();
+      if (!label) continue;
+      if (label.startsWith("@") && label.length > 1) {
+        handle = label.slice(1).replace(/[^A-Za-z0-9_]/g, "") || handle;
+        continue;
+      }
+      // Display name is usually the first non-@ link text; skip pure timestamps.
+      if (!/^\d/.test(label) && !/^(·|•)$/.test(label) && label.length <= 80) {
+        if (!display) display = label;
+      }
     }
-    const label = (link.textContent ?? "").replace(/\s+/g, " ").trim();
-    if (!label) return;
-    if (label.startsWith("@") && label.length > 1) {
-      handle = label.slice(1).replace(/[^A-Za-z0-9_]/g, "") || handle;
-      return;
-    }
-    // Display name is usually the first non-@ link text; skip pure timestamps.
-    if (!/^\d/.test(label) && !/^(·|•)$/.test(label) && label.length <= 80) {
-      if (!display) display = label;
-    }
-  });
+  };
 
-  if (!display && !handle) {
-    const raw = (userName.textContent ?? "").replace(/\s+/g, " ").trim();
-    if (!raw) return undefined;
-    const at = raw.match(/@([A-Za-z0-9_]{1,15})/);
-    if (at) handle = at[1];
-    const beforeAt = raw.split("@")[0]?.trim();
-    if (beforeAt && beforeAt.length >= 1 && beforeAt.length <= 80) display = beforeAt;
+  if (userName) {
+    absorbLinks(Array.from(userName.querySelectorAll("a[href]")));
+    if (!display && !handle) {
+      const raw = (userName.textContent ?? "").replace(/\s+/g, " ").trim();
+      if (raw) {
+        const at = raw.match(/@([A-Za-z0-9_]{1,15})/);
+        if (at) handle = at[1];
+        const beforeAt = raw.split("@")[0]?.trim();
+        if (beforeAt && beforeAt.length >= 1 && beforeAt.length <= 80) display = beforeAt;
+      }
+    }
+  } else {
+    // 2026-12 X Tailwind/Base-UI frontend: author block sits inside
+    // `[data-anchor-to-hovered-child]` (links on main posts, plain text spans on quoted cards).
+    const hoverHeader = Array.from(scope.querySelectorAll("[data-anchor-to-hovered-child]"))
+      .find((node) => !isWithinAnyElement(node, excludedFrames));
+    if (hoverHeader) {
+      absorbLinks(Array.from(hoverHeader.querySelectorAll("a[href]")));
+      if (!display || !handle) {
+        for (const leaf of Array.from(hoverHeader.querySelectorAll("div, span"))) {
+          const hasElementChild = Array.from(leaf.childNodes ?? []).some((child) => child.nodeType === 1);
+          if (hasElementChild) continue;
+          const label = (leaf.textContent ?? "").replace(/\s+/gu, " ").trim();
+          if (!label || label === "认证账号" || /^(·|•)$/u.test(label)) continue;
+          if (/^@[A-Za-z0-9_]{1,15}$/u.test(label)) {
+            handle = handle || label.slice(1);
+          } else if (!display && !/^\d/u.test(label) && label.length <= 80) {
+            display = label;
+          }
+        }
+      }
+    }
   }
 
   if (display && handle) return `${display} (@${handle})`;
@@ -1730,50 +2062,185 @@ function parseXAuthor(scope: ParentNode): string | undefined {
   return undefined;
 }
 
-function parseXPublished(scope: ParentNode): string | undefined {
-  const time = scope.querySelector("time[datetime]");
+export function normalizeXTimestampText(raw: string): string | undefined {
+  const cleaned = raw.replace(/\s+/gu, " ").replace(/[·•]+$/u, "").trim();
+  if (!cleaned) return undefined;
+  // "11:58 · 2026年12月27日" or "下午3:05 · 2026年12月27日"
+  const cn = cleaned.match(
+    /^(?:(上午|下午|凌晨|中午|晚上)\s*)?(\d{1,2}):(\d{2})\s*[·•]\s*(\d{4})年(\d{1,2})月(\d{1,2})日/u,
+  );
+  if (cn) {
+    const [, period, hRaw, mRaw, y, mo, d] = cn;
+    let hour = Number(hRaw);
+    if ((period === "下午" || period === "晚上") && hour < 12) hour += 12;
+    if (period === "凌晨" && hour === 12) hour = 0;
+    const pad = (n: number | string) => String(n).padStart(2, "0");
+    return `${y}-${pad(mo!)}-${pad(d!)} ${pad(hour)}:${pad(mRaw!)}`;
+  }
+  // "11:58 AM · Dec 27, 2026"
+  const en = cleaned.match(
+    /^(\d{1,2}):(\d{2})\s*(AM|PM)?\s*[·•]\s*([A-Za-z]{3,9})\s+(\d{1,2}),\s*(\d{4})/iu,
+  );
+  if (en) {
+    const months: Record<string, string> = {
+      jan: "01", feb: "02", mar: "03", apr: "04", may: "05", jun: "06",
+      jul: "07", aug: "08", sep: "09", oct: "10", nov: "11", dec: "12",
+    };
+    const [, hRaw, mRaw, ampm, monRaw, dRaw, y] = en;
+    const mo = months[monRaw!.slice(0, 3).toLowerCase()];
+    if (mo) {
+      let hour = Number(hRaw);
+      if (ampm?.toUpperCase() === "PM" && hour < 12) hour += 12;
+      if (ampm?.toUpperCase() === "AM" && hour === 12) hour = 0;
+      const pad = (n: number | string) => String(n).padStart(2, "0");
+      return `${y}-${mo}-${pad(dRaw!)} ${pad(hour)}:${pad(mRaw!)}`;
+    }
+  }
+  const cnDateOnly = cleaned.match(/^(\d{4})年(\d{1,2})月(\d{1,2})日$/u);
+  if (cnDateOnly) {
+    const pad = (n: string) => n.padStart(2, "0");
+    return `${cnDateOnly[1]}-${pad(cnDateOnly[2]!)}-${pad(cnDateOnly[3]!)}`;
+  }
+  return cleaned;
+}
+
+function parseXPublished(
+  scope: ParentNode,
+  excludedFrames: readonly Element[] = [],
+  pageHref?: string,
+): string | undefined {
+  const time = Array.from(scope.querySelectorAll("time[datetime]"))
+    .find((node) => !isWithinAnyElement(node, excludedFrames));
   const value = time?.getAttribute("datetime")?.trim();
-  return value && value.length > 0 ? value : undefined;
+  if (value && value.length > 0) return value;
+
+  const targetID = xStatusIDFromHref(pageHref);
+  const statusLinks = Array.from(scope.querySelectorAll("a[href*='/status/']"))
+    .filter((anchor) => !isWithinAnyElement(anchor, excludedFrames));
+  for (const link of statusLinks) {
+    const href = (link.getAttribute("href") ?? "").split("?")[0]?.trim() ?? "";
+    if (!/\/status(?:es)?\/\d+\/?$/iu.test(href)) continue;
+    if (targetID && xStatusIDFromHref(href) !== targetID && statusLinks.length > 1) continue;
+    const label = (link.textContent ?? "").replace(/\s+/gu, " ").trim();
+    if (!label) continue;
+    const normalized = normalizeXTimestampText(label);
+    if (normalized) return normalized;
+  }
+  return undefined;
 }
 
 /**
- * Only accept stable aria-label counts. Unknown / non-numeric chrome is ignored
- * (never dumped into the body).
+ * Only accept stable aria-label / analytics counts. Unknown / non-numeric chrome
+ * is ignored (never dumped into the body).
  */
-function parseXEngagement(scope: ParentNode): {
+function parseXEngagement(
+  scope: ParentNode,
+  excludedFrames: readonly Element[] = [],
+): {
   likes?: string;
   replies?: string;
   reposts?: string;
+  collects?: string;
+  views?: string;
 } {
-  const out: { likes?: string; replies?: string; reposts?: string } = {};
-  const like = parseAriaCount(scope, "[data-testid='like'], [data-testid='unlike']", /like|喜欢|赞/i);
-  const reply = parseAriaCount(scope, "[data-testid='reply']", /repl(?:y|ies)|回复|回应/i);
-  const repost = parseAriaCount(
-    scope,
-    "[data-testid='retweet'], [data-testid='unretweet']",
-    /repost|retweet|转帖|转发|转推/i,
-  );
+  const out: {
+    likes?: string;
+    replies?: string;
+    reposts?: string;
+    collects?: string;
+    views?: string;
+  } = {};
+  const like =
+    parseAriaCount(scope, "[data-testid='like'], [data-testid='unlike']", /like|点赞|喜欢|赞/iu, excludedFrames)
+    || parseNewXActionBarCount(scope, /like|点赞|喜欢|赞/iu, excludedFrames);
+  const reply =
+    parseAriaCount(scope, "[data-testid='reply']", /repl(?:y|ies)|回复|回应/iu, excludedFrames)
+    || parseNewXActionBarCount(scope, /repl(?:y|ies)|回复|回应/iu, excludedFrames);
+  const repost =
+    parseAriaCount(
+      scope,
+      "[data-testid='retweet'], [data-testid='unretweet']",
+      /repost|retweet|转帖|转发|转推/iu,
+      excludedFrames,
+    )
+    || parseNewXActionBarCount(scope, /repost|retweet|转帖|转发|转推/iu, excludedFrames);
+  const collects =
+    parseAriaCount(
+      scope,
+      "[data-testid='bookmark'], [data-testid='removeBookmark']",
+      /bookmark|书签|收藏/iu,
+      excludedFrames,
+    )
+    || parseNewXActionBarCount(scope, /bookmark|书签|收藏/iu, excludedFrames);
+  const views = parseXViewsCount(scope, excludedFrames);
   if (like) out.likes = like;
   if (reply) out.replies = reply;
   if (repost) out.reposts = repost;
+  if (collects) out.collects = collects;
+  if (views) out.views = views;
   return out;
 }
 
-function parseAriaCount(scope: ParentNode, selector: string, verb: RegExp): string | undefined {
-  const node = scope.querySelector(selector);
+function extractXCountFromAriaLabel(label: string, verb: RegExp): string | undefined {
+  if (!label || !verb.test(label)) return undefined;
+  // Examples: "123 Likes. Like", "206 次点赞。点赞", "448 次加入书签。已加入书签", "赞 1.2万"
+  const match =
+    label.match(/([\d.,]+ ?[KkMm万亿]?)\s*(?:次|条|个)?(?:加入)?\s*(?:Likes?|Replies|Reposts?|Retweets?|Bookmarks?|点赞|喜欢|赞|回复|回应|转帖|转发|转推|书签|收藏)/iu)
+    || label.match(/(?:Likes?|Replies|Reposts?|Retweets?|Bookmarks?|点赞|喜欢|赞|回复|回应|转帖|转发|转推|书签|收藏)\s*([\d.,]+ ?[KkMm万亿]?)/iu);
+  const value = match?.[1]?.replace(/\s+/gu, "").trim();
+  if (!value || !/\d/u.test(value)) return undefined;
+  return value;
+}
+
+function parseAriaCount(
+  scope: ParentNode,
+  selector: string,
+  verb: RegExp,
+  excludedFrames: readonly Element[] = [],
+): string | undefined {
+  const node = Array.from(scope.querySelectorAll(selector))
+    .find((candidate) => !isWithinAnyElement(candidate, excludedFrames));
   if (!node) return undefined;
   const label =
-    node.getAttribute("aria-label")?.trim() ||
-    node.closest("[aria-label]")?.getAttribute("aria-label")?.trim() ||
-    "";
-  if (!label || !verb.test(label)) return undefined;
-  // Examples: "123 Likes. Like", "1,234 likes", "12 次喜欢", "赞 1.2万"
-  const match =
-    label.match(/([\d.,]+ ?[KkMm万亿]?)\s*(?:次)?\s*(?:Likes?|Replies|Reposts?|Retweets?|喜欢|赞|回复|回应|转帖|转发|转推)/i) ||
-    label.match(/(?:Likes?|Replies|Reposts?|Retweets?|喜欢|赞|回复|回应|转帖|转发|转推)\s*([\d.,]+ ?[KkMm万亿]?)/i);
-  const value = match?.[1]?.trim();
-  if (!value || !/[\d]/.test(value)) return undefined;
-  return value;
+    node.getAttribute("aria-label")?.trim()
+    || node.closest?.("[aria-label]")?.getAttribute("aria-label")?.trim()
+    || "";
+  return extractXCountFromAriaLabel(label, verb);
+}
+
+function parseNewXActionBarCount(
+  scope: ParentNode,
+  verb: RegExp,
+  excludedFrames: readonly Element[] = [],
+): string | undefined {
+  const buttons = Array.from(scope.querySelectorAll("[role='group'] button"))
+    .filter((candidate) => !isWithinAnyElement(candidate, excludedFrames));
+  for (const button of buttons) {
+    const label = button.getAttribute("aria-label")?.trim() ?? "";
+    const count = extractXCountFromAriaLabel(label, verb);
+    if (!count) continue;
+    // New X sets aria-label="0 条回复。回复" even when visible button text is empty.
+    if (count === "0" && !(button.textContent ?? "").trim()) continue;
+    return count;
+  }
+  return undefined;
+}
+
+function parseXViewsCount(
+  scope: ParentNode,
+  excludedFrames: readonly Element[] = [],
+): string | undefined {
+  const links = Array.from(scope.querySelectorAll("a[href$='/analytics']"))
+    .filter((candidate) => !isWithinAnyElement(candidate, excludedFrames));
+  for (const link of links) {
+    const raw = ((link.textContent ?? "") || (link.getAttribute("aria-label") ?? ""))
+      .replace(/\s+/gu, " ")
+      .trim();
+    const match = raw.match(/([\d.,]+\s*[KkMm万亿]?)\s*(?:次)?(?:浏览|查看|Views?)/iu);
+    const value = match?.[1]?.replace(/\s+/gu, "").trim();
+    if (value && /\d/u.test(value)) return value;
+  }
+  return undefined;
 }
 
 /**
@@ -2105,9 +2572,7 @@ export function gitHubBlobTitle(documentLike: Document): string | null {
 
 function resolveTitle(documentLike: Document): string {
   if (isXStatusURL(documentLike.location.href)) {
-    const article =
-      documentLike.querySelector("article[data-testid='tweet']") ??
-      documentLike.querySelector("article");
+    const article = findFocalXArticle(documentLike, documentLike.location.href);
     const body = buildXStatusBody(documentLike, article, documentLike.location.href);
     const short = formatXDisplayTitle(firstProseFromMarkdown(body), documentLike.title ?? "");
     if (short) return short;

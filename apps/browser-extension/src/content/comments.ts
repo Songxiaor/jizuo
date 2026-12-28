@@ -469,53 +469,126 @@ function xStatusIDFromURL(rawURL: string): string | undefined {
   return rawURL.match(/\/status\/(\d+)/u)?.[1];
 }
 
+function isNestedXQuoteNode(node: Element, owningArticle: Element): boolean {
+  let current: Node | null = node.parentNode;
+  while (current && current !== owningArticle) {
+    if (current.nodeType === 1) {
+      const el = current as Element;
+      const tag = (el.tagName ?? "").toLowerCase();
+      if (
+        tag === "article"
+        || el.getAttribute("data-slot") === "embedded-tweet-frame"
+        || el.getAttribute("data-testid") === "quoteTweet"
+      ) {
+        return true;
+      }
+    }
+    current = current.parentNode;
+  }
+  return false;
+}
+
+function findXArticleStatusLink(article: Element): HTMLAnchorElement | undefined {
+  const links = Array.from(article.querySelectorAll<HTMLAnchorElement>("a[href*='/status/']"))
+    .filter((link) => !isNestedXQuoteNode(link, article));
+  const withTime = links.find((link) => link.querySelector("time"));
+  if (withTime) return withTime;
+  return links.find((link) => {
+    const rawHref = (link.getAttribute("href") ?? "").split("?")[0]?.trim() ?? "";
+    return /^\/[A-Za-z0-9_]{1,15}\/status\/\d+\/?$/u.test(rawHref)
+      && Boolean((link.textContent ?? "").trim());
+  });
+}
+
 const xReader: CommentReader = {
   topRendered(documentLike) {
     const focalID = xStatusIDFromURL(documentLike.location.href);
-    return Array.from(documentLike.querySelectorAll<HTMLAnchorElement>("article[data-testid='tweet'] a[href*='/status/']"))
-      .some((link) => Boolean(link.querySelector("time")) && xStatusIDFromURL(link.href) === focalID);
+    const articles = Array.from(documentLike.querySelectorAll("article"))
+      .filter((art) => !art.parentNode || !(art as HTMLElement).parentElement?.closest("article"));
+    return articles.some((art) => {
+      const link = findXArticleStatusLink(art);
+      return Boolean(link && xStatusIDFromURL(link.href || link.getAttribute("href") || "") === focalID);
+    });
   },
   read(documentLike) {
     const focalID = xStatusIDFromURL(documentLike.location.href);
-    const cells = Array.from(documentLike.querySelectorAll("[data-testid='cellInnerDiv']"));
+    const legacyCells = Array.from(documentLike.querySelectorAll("[data-testid='cellInnerDiv']"));
+    const topArticles = Array.from(documentLike.querySelectorAll("article"))
+      .filter((art) => {
+        let cur: Node | null = art.parentNode;
+        while (cur) {
+          if (cur.nodeType === 1 && (cur as Element).tagName.toLowerCase() === "article") return false;
+          cur = cur.parentNode;
+        }
+        return true;
+      });
+    const units: Array<{ container: Element; article: Element | null }> = legacyCells.length > 0
+      ? legacyCells.map((cell) => ({
+        container: cell,
+        article: cell.querySelector("article[data-testid='tweet']") ?? cell.querySelector("article"),
+      }))
+      : topArticles.map((art) => ({ container: art, article: art }));
     const comments: CapturedComment[] = [];
-    // X 的列表是虚拟滚动：往下翻后原推文会被移出 DOM。原推文不在时，
-    // 页面上剩下的就都是它下面的回复（仍排除原推文自己）。
-    const statusIDOf = (cell: Element): string | undefined => {
-      const link = Array.from(cell.querySelectorAll<HTMLAnchorElement>("article[data-testid='tweet'] a[href*='/status/']"))
-        .find((candidate) => candidate.querySelector("time"));
-      return link ? xStatusIDFromURL(link.href) : undefined;
+    const statusIDOf = (article: Element | null): string | undefined => {
+      if (!article) return undefined;
+      const link = findXArticleStatusLink(article);
+      return link ? xStatusIDFromURL(link.href || link.getAttribute("href") || "") : undefined;
     };
-    const focalRendered = Boolean(focalID) && cells.some((cell) => statusIDOf(cell) === focalID);
+    const focalRendered = Boolean(focalID) && units.some((u) => statusIDOf(u.article) === focalID);
     let afterFocal = !focalRendered;
     let anchor: Element | null = null;
-    for (const cell of cells) {
+    for (const unit of units) {
       // 回复下面是「发现更多」推荐流，不属于这条推文的评论区。
-      const heading = clean(cell.querySelector("h2")?.textContent);
+      const heading = clean(unit.container.querySelector("h2")?.textContent);
       if (afterFocal && heading && /Discover more|More posts|发现更多|更多帖子|更多内容/iu.test(heading)) break;
-      const article = cell.querySelector("article[data-testid='tweet']");
+      const article = unit.article;
       if (!article) continue;
-      const statusLink = Array.from(article.querySelectorAll<HTMLAnchorElement>("a[href*='/status/']"))
-        .find((link) => link.querySelector("time"));
-      const statusID = statusLink ? xStatusIDFromURL(statusLink.href) : undefined;
+      const statusLink = findXArticleStatusLink(article);
+      const statusID = statusLink ? xStatusIDFromURL(statusLink.href || statusLink.getAttribute("href") || "") : undefined;
       if (!afterFocal) {
         if (statusID === focalID || (!statusID && article.getAttribute("tabindex") === "-1")) afterFocal = true;
         continue;
       }
       // 广告没有带时间的推文链接，已在这里排除；placementTracking 是视频播放器，不代表广告。
       if (!statusID || statusID === focalID) continue;
-      const textNode = article.querySelector("[data-testid='tweetText']");
+      const textNode =
+        Array.from(article.querySelectorAll("[data-testid='tweetText']"))
+          .find((n) => !isNestedXQuoteNode(n, article))
+        ?? Array.from(article.querySelectorAll("div[lang]"))
+          .find((n) => !isNestedXQuoteNode(n, article));
       const body = textNode ? elementMarkdown(textNode, documentLike.location.href) : "";
       if (!body) continue;
-      const nameBlock = article.querySelector("[data-testid='User-Name']");
-      const handle = Array.from(nameBlock?.querySelectorAll("a[href^='/']") ?? [])
+      const nameBlock =
+        Array.from(article.querySelectorAll("[data-testid='User-Name']"))
+          .find((n) => !isNestedXQuoteNode(n, article))
+        ?? Array.from(article.querySelectorAll("[data-anchor-to-hovered-child]"))
+          .find((n) => !isNestedXQuoteNode(n, article));
+      const nameLinks = Array.from(nameBlock?.querySelectorAll("a[href^='/']") ?? []);
+      const handle = nameLinks
         .map((link) => clean(link.textContent))
         .find((text) => text.startsWith("@"));
-      const displayName = clean(nameBlock?.querySelector("a span")?.textContent);
-      const author = [displayName, handle].filter(Boolean).join(" ") || handle || "未知用户";
-      const likeButton = article.querySelector("[data-testid='like'], [data-testid='unlike']");
-      const likes = likesText(likeButton?.getAttribute("aria-label")?.match(/[\d,.万kK]+/u)?.[0] ?? likeButton?.textContent);
-      const published = article.querySelector("time")?.getAttribute("datetime") ?? undefined;
+      const spanCandidate = clean(nameBlock?.querySelector("a span")?.textContent);
+      const displayName =
+        (spanCandidate && !spanCandidate.startsWith("@") ? spanCandidate : "")
+        || nameLinks
+          .map((link) => clean(link.textContent))
+          .find((text) => Boolean(text) && !text.startsWith("@"))
+        || "";
+      const author =
+        displayName && handle && displayName.toLowerCase() !== handle.toLowerCase()
+          ? `${displayName} ${handle}`
+          : (displayName || handle || "未知用户");
+      const likeButton =
+        Array.from(article.querySelectorAll("[data-testid='like'], [data-testid='unlike']"))
+          .find((n) => !isNestedXQuoteNode(n, article))
+        ?? Array.from(article.querySelectorAll("[role='group'] button"))
+          .find((btn) => !isNestedXQuoteNode(btn, article) && /like|点赞|喜欢|赞/iu.test(btn.getAttribute("aria-label") ?? ""));
+      const rawLikeText = likeButton?.getAttribute("aria-label")?.match(/[\d,.万kK]+/u)?.[0] ?? likeButton?.textContent;
+      const likes = rawLikeText === "0" && !clean(likeButton?.textContent) ? undefined : likesText(rawLikeText);
+      const published =
+        article.querySelector("time")?.getAttribute("datetime")
+        ?? (clean(statusLink?.textContent) || undefined);
+      const rawPermalink = statusLink?.href || (statusLink?.getAttribute("href") ? absoluteUrl(statusLink.getAttribute("href")!, documentLike.location.href) : undefined);
       comments.push({
         id: `x-${statusID}`,
         author,
@@ -523,9 +596,9 @@ const xReader: CommentReader = {
         depth: 0,
         ...(likes && likes !== "0" ? { likes } : {}),
         ...(published ? { published } : {}),
-        ...(statusLink ? { permalink: statusLink.href.split("?")[0] } : {}),
+        ...(rawPermalink ? { permalink: rawPermalink.split("?")[0] } : {}),
       });
-      anchor = cell;
+      anchor = unit.container;
     }
     return { comments, anchor };
   },
@@ -742,7 +815,10 @@ const douyinReader: CommentReader = {
       if (!author) continue;
       const body = douyinCommentBody(lines, author);
       if (!body) continue;
-      const published = lines.find((line) => /(\d+\s*(秒|分钟|小时|天|周|月|年)前|\d{4}-\d{2}-\d{2}|\d{1,2}-\d{1,2}|昨天|刚刚)/u.test(line));
+      const published = lines.find((line) =>
+        line.length <= 32
+        && /^(?:\d+\s*(?:秒|分钟|小时|天|周|月|年)前|\d{4}-\d{2}-\d{2}|\d{1,2}-\d{1,2}|昨天|刚刚)(?:\s|$|[·•\u4e00-\u9fff])/u.test(line),
+      );
       // 统计区第一个数字是点赞（其后是分享、回复）。
       const likes = likesText(Array.from(item.querySelectorAll(".comment-item-stats-container p span, [class*='like'] span, [data-e2e='comment-like-count']"))
         .map(own).find(Boolean)?.textContent);

@@ -318,6 +318,8 @@ final class ManualLinkViewModel: ObservableObject {
   var outcomeStore: CaptureOutcomeStore? = .shared
   /// 批量/AI 加入的视频下载落地后调用（只传任务编号）。是否自动转写由接收方按用户设置决定。
   var onBatchVideoDownloaded: (@MainActor (TaskID) -> Void)?
+  /// 后台补评论落库后通知历史视图刷新当前打开的详情页，使「评论」页签即时出现。
+  var onCommentsAttached: (@MainActor (TaskID) -> Void)?
 
   /// 浏览器代抓。为 nil 时（测试/未接线）抓取失败就是失败，行为与以前一致。
   var browserRelay: (any BrowserCaptureRelaying)?
@@ -932,12 +934,14 @@ final class ManualLinkViewModel: ObservableObject {
       expectedCount: collection.expectedCount,
       selected: Array(collection.comments.prefix(limit))
     )
-    try? history.updateSnapshotBodyText(
+    if (try? history.updateSnapshotBodyText(
       taskID: taskID,
       snapshotID: snapshotID,
       bodyText: body,
       updatedAtMilliseconds: Int64((Date().timeIntervalSince1970 * 1_000).rounded())
-    )
+    )) != nil {
+      onCommentsAttached?(taskID)
+    }
     if collection.loginRequired == true {
       captureNotice = CaptureRouteGuidance.commentsLoginWallNotice(for: url)
     }
@@ -1658,6 +1662,69 @@ final class ManualLinkViewModel: ObservableObject {
       if let capturedDocument { imageCache?.discardStaged(captureID: capturedDocument.requestID) }
       throw error
     }
+  }
+
+  /// 浏览器扩展抓入的 X 帖子若因页面未展开（「显示更多」/「Show more」）或 DOM 改版缺失结构化元信息，
+  /// 在后台用公开/匿名 GraphQL 端点静默补齐完整正文、配图与引用卡，并保留扩展已抓到的评论段。
+  func enrichDegradedXBrowserCaptureIfNeeded(_ capture: CurrentCapture) async {
+    guard capture.allowsAutomaticEnrichment,
+          capture.document.platform == "x",
+          capture.document.sourceLabel == "Current page DOM",
+          let xResolver,
+          let ingestor,
+          let tweetID = XTweetResolver.tweetID(from: capture.document.url)
+    else { return }
+
+    let parsed = MarkdownNoteFrontmatter.parse(capture.document.text)
+    let split = CommentsTabSplit.split(parsed.body)
+    let trimmedBody = split.article.trimmingCharacters(in: .whitespacesAndNewlines)
+    let lacksAuthor = parsed.author?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false
+    let looksUnexpanded = trimmedBody.hasSuffix("显示更多")
+      || trimmedBody.hasSuffix("Show more")
+      || capture.document.completeness != "full_article"
+    guard lacksAuthor || looksUnexpanded else { return }
+
+    guard let resolved = await xResolver.resolveTweet(id: tweetID) else { return }
+    let baseDoc = resolved.capturedDocument(
+      createdAt: ISO8601DateFormatter().string(from: Date())
+    )
+    let enrichedText: String = {
+      guard !split.comments.isEmpty else { return baseDoc.text }
+      return "\(baseDoc.text)\n\n\(split.comments)"
+    }()
+    let enrichedDoc = CapturedDocument(
+      requestID: UUID().uuidString.lowercased(),
+      createdAt: baseDoc.createdAt,
+      origin: baseDoc.origin,
+      url: baseDoc.url,
+      title: baseDoc.title,
+      platform: baseDoc.platform,
+      method: baseDoc.method,
+      text: enrichedText,
+      completeness: baseDoc.completeness,
+      capturedAt: baseDoc.capturedAt,
+      sourceLabel: baseDoc.sourceLabel,
+      usedCookie: false,
+      media: baseDoc.media
+    )
+    if RemoteMarkdownImageStagingPolicy.allows(enrichedDoc),
+       let imageCache, let resources = imageResources {
+      await imageCache.stageRemoteMarkdownImages(
+        markdown: enrichedDoc.text,
+        captureID: enrichedDoc.requestID,
+        resources: resources
+      )
+    }
+    guard let accepted = try? await ingestor.ingest(
+      enrichedDoc,
+      suppressesAutomaticEnrichment: true,
+      navigationIntent: capture.navigationIntent
+    ) else { return }
+    imageCache?.promote(
+      captureID: enrichedDoc.requestID,
+      taskID: accepted.taskID,
+      snapshotID: accepted.snapshotID
+    )
   }
 
   /// 从链接读出页面。App 自己的直读/渲染路径都在这；全部失败时由调用方决定要不要代抓。
